@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '248 · 2026-11-27';
+const APP_VERSION = '249 · 2026-12-04';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -32340,8 +32340,8 @@ function renderCatalogue() {
   const kpi = (val, label, sous, color) => `
     <div style="flex:1;min-width:148px;background:var(--surface);border:1px solid var(--color-border);border-radius:12px;padding:12px 14px">
       <div style="font-size:22px;font-weight:800;color:${color || 'var(--text)'};line-height:1">${val}</div>
-      <div style="font-size:11.5px;color:var(--muted);margin-top:3px;text-transform:uppercase;letter-spacing:.03em">${label}</div>
-      ${sous ? `<div style="font-size:11px;color:var(--muted);opacity:.75;margin-top:2px">${sous}</div>` : ''}
+      <div style="font-size:12px;color:var(--muted);margin-top:3px;text-transform:uppercase;letter-spacing:.03em">${label}</div>
+      ${sous ? `<div style="font-size:12px;color:var(--muted);opacity:.75;margin-top:2px">${sous}</div>` : ''}
     </div>`;
   const pctMes = p.lignes ? Math.round(p.mesurees / p.lignes * 100) : 0;
   kpisEl.innerHTML =
@@ -32425,8 +32425,8 @@ function _catVide(titre, sous) {
 function _catBadgeRef(prix) {
   if (!prix) return '';
   return prix.refSrc === 'mode'
-    ? `<span title="Prix le plus souvent pratiqué" style="background:#dcfce7;color:#15803d;border-radius:999px;padding:1px 8px;font-size:10.5px;font-weight:600">le plus pratiqué</span>`
-    : `<span title="Médiane des prix relevés" style="background:#fef3c7;color:#b45309;border-radius:999px;padding:1px 8px;font-size:10.5px;font-weight:600">médiane</span>`;
+    ? `<span title="Prix le plus souvent pratiqué" style="background:#dcfce7;color:#15803d;border-radius:999px;padding:1px 8px;font-size:12px;font-weight:600">le plus pratiqué</span>`
+    : `<span title="Médiane des prix relevés" style="background:#fef3c7;color:#b45309;border-radius:999px;padding:1px 8px;font-size:12px;font-weight:600">médiane</span>`;
 }
 
 function _catArticlesHtml(d) {
@@ -32439,25 +32439,25 @@ function _catArticlesHtml(d) {
     const ouvert = _catOuverts.has(a.id);
     const p = a.prix;
     const tags = a.mesures.slice(0, 3).map(m =>
-      `<span style="font-size:10.5px;background:var(--surface2);border:1px solid var(--color-border);border-radius:6px;padding:1px 6px;white-space:nowrap">${escapeHtml(m.libelle)}</span>`).join(' ') +
-      (a.mesures.length > 3 ? ` <span style="font-size:10.5px;color:var(--muted)">+${a.mesures.length - 3}</span>` : '');
+      `<span style="font-size:12px;background:var(--surface2);border:1px solid var(--color-border);border-radius:6px;padding:1px 6px;white-space:nowrap">${escapeHtml(m.libelle)}</span>`).join(' ') +
+      (a.mesures.length > 3 ? ` <span style="font-size:12px;color:var(--muted)">+${a.mesures.length - 3}</span>` : '');
     return `
       <tr onclick="catToggleArticle('${a.id}')" style="cursor:pointer;border-top:1px solid var(--color-border);${ouvert ? 'background:#e8f4f0' : ''}">
         <td style="padding:10px 12px">
           <div style="font-weight:600;font-size:13px">${escapeHtml(a.libelle)}</div>
-          ${a.alt.length ? `<div style="font-size:11px;color:var(--muted);margin-top:1px">aussi saisi : ${escapeHtml(a.alt.slice(0, 2).join(' · '))}</div>` : ''}
+          ${a.alt.length ? `<div style="font-size:12px;color:var(--muted);margin-top:1px">aussi saisi : ${escapeHtml(a.alt.slice(0, 2).join(' · '))}</div>` : ''}
         </td>
-        <td style="padding:10px 12px"><span style="background:#e8f4f0;color:#1a4a3a;border-radius:999px;padding:2px 9px;font-size:11px;font-weight:600;white-space:nowrap">${escapeHtml(a.familleNom)}</span></td>
+        <td style="padding:10px 12px"><span style="background:#e8f4f0;color:#1a4a3a;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:600;white-space:nowrap">${escapeHtml(a.familleNom)}</span></td>
         <td style="padding:10px 12px;text-align:right;white-space:nowrap">
           <div style="font-weight:800;font-size:13.5px">${_catAr(p && p.ref)}</div>
           <div style="margin-top:2px">${_catBadgeRef(p)}</div>
         </td>
         <td style="padding:10px 12px;text-align:right;white-space:nowrap;font-size:12px;color:var(--muted)">
           ${p ? _catFmt(p.min) + ' – ' + _catFmt(p.max) : '—'}
-          <div style="font-size:11px;opacity:.8">${p ? p.n + (p.n > 1 ? ' prix relevés' : ' prix relevé') : ''}</div>
+          <div style="font-size:12px;opacity:.8">${p ? p.n + (p.n > 1 ? ' prix relevés' : ' prix relevé') : ''}</div>
         </td>
         <td class="cat-col-opt" style="padding:10px 12px;text-align:right;font-size:12.5px">${_catFmt(a.qte)}</td>
-        <td style="padding:10px 12px">${a.mesures.length ? tags : `<span style="font-size:11.5px;color:var(--muted);opacity:.75">aucune dimension saisie</span>`}</td>
+        <td style="padding:10px 12px">${a.mesures.length ? tags : `<span style="font-size:12px;color:var(--muted);opacity:.75">aucune dimension saisie</span>`}</td>
         <td class="cat-col-opt" style="padding:10px 12px;text-align:right;font-size:12.5px">${_catFmt(a.ca)}</td>
       </tr>
       ${ouvert ? `<tr><td colspan="7" style="padding:0 12px 14px;background:var(--surface2)">${_catDetailHtml(a)}</td></tr>` : ''}`;
@@ -32473,12 +32473,12 @@ function _catArticlesHtml(d) {
         <table style="width:100%;border-collapse:collapse;min-width:720px">
           <thead><tr style="background:var(--surface2)">
             ${['Article','Famille','Prix de référence','Fourchette','Vendus','Mesures observées','CA'].map((h, i) =>
-              `<th class="${i === 4 || i === 6 ? 'cat-col-opt' : ''}" style="text-align:${i >= 2 && i !== 5 ? 'right' : 'left'};padding:9px 12px;font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;white-space:nowrap">${h}</th>`).join('')}
+              `<th class="${i === 4 || i === 6 ? 'cat-col-opt' : ''}" style="text-align:${i >= 2 && i !== 5 ? 'right' : 'left'};padding:9px 12px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;white-space:nowrap">${h}</th>`).join('')}
           </tr></thead>
           <tbody>${lignes}</tbody>
         </table>
       </div>
-      <div style="padding:10px 14px;border-top:1px solid var(--color-border);font-size:11.5px;color:var(--muted)">${pied}</div>
+      <div style="padding:10px 14px;border-top:1px solid var(--color-border);font-size:12px;color:var(--muted)">${pied}</div>
     </div>`;
 }
 
@@ -32488,7 +32488,7 @@ function _catDetailHtml(a) {
       <table style="width:100%;border-collapse:collapse;min-width:560px">
         <thead><tr>
           ${['Mesure','Relevés','Prix de référence','Fourchette','Surface','Ar / m²','Lue dans'].map((h, i) =>
-            `<th style="text-align:${i >= 1 && i <= 5 ? 'right' : 'left'};padding:6px 10px;font-size:10px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;white-space:nowrap">${h}</th>`).join('')}
+            `<th style="text-align:${i >= 1 && i <= 5 ? 'right' : 'left'};padding:6px 10px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;white-space:nowrap">${h}</th>`).join('')}
         </tr></thead>
         <tbody>${a.mesures.map(m => `
           <tr style="border-top:1px solid var(--color-border)">
@@ -32498,7 +32498,7 @@ function _catDetailHtml(a) {
             <td style="padding:6px 10px;font-size:12px;text-align:right;color:var(--muted)">${m.prix ? _catFmt(m.prix.min) + ' – ' + _catFmt(m.prix.max) : '—'}</td>
             <td style="padding:6px 10px;font-size:12px;text-align:right">${m.surfaceM2 ? String(m.surfaceM2.toFixed(2)).replace('.', ',') + ' m²' : '—'}</td>
             <td style="padding:6px 10px;font-size:12px;text-align:right">${m.arM2 ? _catFmt(m.arM2) : '—'}</td>
-            <td style="padding:6px 10px;font-size:11.5px;color:var(--muted)">${escapeHtml({ nom:"nom de l'article", perso:'personnalisation', notes:'notes de commande' }[m.src] || '—')}</td>
+            <td style="padding:6px 10px;font-size:12px;color:var(--muted)">${escapeHtml({ nom:"nom de l'article", perso:'personnalisation', notes:'notes de commande' }[m.src] || '—')}</td>
           </tr>`).join('')}</tbody>
       </table>
     </div>`
@@ -32517,9 +32517,9 @@ function _catDetailHtml(a) {
     `<span><b style="color:var(--text);font-weight:700">${escapeHtml(k)}</b> ${escapeHtml(String(v))}</span>`).join('');
 
   return `<div style="padding-top:10px">
-    <div style="font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:7px">Mesures relevées et prix correspondants</div>
+    <div style="font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:7px">Mesures relevées et prix correspondants</div>
     ${mes}
-    <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;font-size:11.5px;color:var(--muted)">${meta}</div>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;font-size:12px;color:var(--muted)">${meta}</div>
   </div>`;
 }
 
@@ -32536,7 +32536,7 @@ function _catGrillesHtml(d) {
       return `<div style="background:var(--surface);border:1px solid var(--color-border);border-radius:12px;overflow:hidden;min-width:0">
         <div style="display:flex;align-items:center;gap:8px;padding:10px 13px;background:var(--surface2);border-bottom:1px solid var(--color-border)">
           <div style="font-size:13px;font-weight:700">${escapeHtml(f.familleNom)}</div>
-          ${f.arM2Median ? `<div style="margin-left:auto;font-size:11.5px;font-weight:700;color:var(--accent2);white-space:nowrap">${_catFmt(f.arM2Median)} Ar/m²</div>` : ''}
+          ${f.arM2Median ? `<div style="margin-left:auto;font-size:12px;font-weight:700;color:var(--accent2);white-space:nowrap">${_catFmt(f.arM2Median)} Ar/m²</div>` : ''}
         </div>
         <div style="padding:4px 13px 12px">${mes.map(m => `
           <div style="padding:7px 0;border-bottom:1px solid var(--color-border)">
@@ -32547,7 +32547,7 @@ function _catGrillesHtml(d) {
             <div style="height:4px;border-radius:2px;background:var(--surface2);margin:4px 0 3px;overflow:hidden">
               <div style="height:100%;width:${Math.max(3, Math.round(m.prix.ref / top * 100))}%;background:var(--accent2);border-radius:2px"></div>
             </div>
-            <div style="font-size:10.5px;color:var(--muted)">${m.lignes} relevé${m.lignes > 1 ? 's' : ''} · ${_catFmt(m.prix.min)} – ${_catFmt(m.prix.max)} Ar${m.arM2 ? ' · ' + _catFmt(m.arM2) + ' Ar/m²' : ''}</div>
+            <div style="font-size:12px;color:var(--muted)">${m.lignes} relevé${m.lignes > 1 ? 's' : ''} · ${_catFmt(m.prix.min)} – ${_catFmt(m.prix.max)} Ar${m.arM2 ? ' · ' + _catFmt(m.arM2) + ' Ar/m²' : ''}</div>
           </div>`).join('')}</div>
       </div>`;
     }).join('') + `</div>`;
@@ -32573,15 +32573,15 @@ function _catFichesHtml(d) {
     return `<tr style="border-top:1px solid var(--color-border)">
       <td style="padding:9px 12px">
         <div style="font-weight:600;font-size:13px">${escapeHtml(fi.name || '')}</div>
-        ${_catMesureUtile(mes) ? `<div style="font-size:11px;color:var(--muted)">${escapeHtml(mes.libelle)}</div>` : ''}
+        ${_catMesureUtile(mes) ? `<div style="font-size:12px;color:var(--muted)">${escapeHtml(mes.libelle)}</div>` : ''}
       </td>
-      <td style="padding:9px 12px"><span style="background:#e8f4f0;color:#1a4a3a;border-radius:999px;padding:2px 9px;font-size:11px;font-weight:600;white-space:nowrap">${escapeHtml(fam.nom)}</span></td>
+      <td style="padding:9px 12px"><span style="background:#e8f4f0;color:#1a4a3a;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:600;white-space:nowrap">${escapeHtml(fam.nom)}</span></td>
       <td style="padding:9px 12px;text-align:right;font-weight:700;white-space:nowrap">${_catAr(pv)}</td>
       <td style="padding:9px 12px;text-align:right;white-space:nowrap">
-        ${prat ? _catAr(prat.prix.ref) + `<div style="font-size:10.5px;color:var(--muted)">${escapeHtml(prat.libelle)}</div>` : '—'}
+        ${prat ? _catAr(prat.prix.ref) + `<div style="font-size:12px;color:var(--muted)">${escapeHtml(prat.libelle)}</div>` : '—'}
       </td>
       <td style="padding:9px 12px;text-align:right;font-weight:700;color:${coul};white-space:nowrap">${ecart == null ? '—' : (ecart > 0 ? '+' : '') + _catFmt(ecart)}</td>
-      <td class="cat-col-opt" style="padding:9px 12px;text-align:right;white-space:nowrap">${fi.cost ? _catAr(fi.cost) : `<span style="color:var(--muted);font-size:11.5px">non saisi</span>`}</td>
+      <td class="cat-col-opt" style="padding:9px 12px;text-align:right;white-space:nowrap">${fi.cost ? _catAr(fi.cost) : `<span style="color:var(--muted);font-size:12px">non saisi</span>`}</td>
       <td class="cat-col-opt" style="padding:9px 12px;text-align:right;white-space:nowrap">${fi.cost ? _catAr(pv - Number(fi.cost)) : '—'}</td>
       <td class="cat-col-opt" style="padding:9px 12px;text-align:right">${_catFmt(fi.stock || 0)}</td>
     </tr>`;
@@ -32597,7 +32597,7 @@ function _catFichesHtml(d) {
       <table style="width:100%;border-collapse:collapse;min-width:720px">
         <thead><tr style="background:var(--surface2)">
           ${['Fiche','Famille','Prix fiche','Prix pratiqué','Écart','Prix d\'achat','Marge fiche','Stock'].map((h, i) =>
-            `<th class="${i >= 5 ? 'cat-col-opt' : ''}" style="text-align:${i >= 2 ? 'right' : 'left'};padding:9px 12px;font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;white-space:nowrap">${h}</th>`).join('')}
+            `<th class="${i >= 5 ? 'cat-col-opt' : ''}" style="text-align:${i >= 2 ? 'right' : 'left'};padding:9px 12px;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;white-space:nowrap">${h}</th>`).join('')}
         </tr></thead>
         <tbody>${lignes}</tbody>
       </table>

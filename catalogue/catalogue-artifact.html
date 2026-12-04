@@ -118,7 +118,7 @@ body {
 .tete-haut { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .marque {
   display: inline-flex; align-items: center; gap: 7px;
-  font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .14em;
+  font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .14em;
   color: rgba(255,255,255,.6);
 }
 .puce-src {
@@ -126,7 +126,7 @@ body {
   display: inline-flex; align-items: center; gap: 6px;
   background: rgba(255,255,255,.12); color: #fff;
   padding: 5px 11px; border-radius: 999px;
-  font-size: 11.5px; font-weight: 500;
+  font-size: 12px; font-weight: 500;
 }
 
 /* ---- reperes ---- */
@@ -141,14 +141,14 @@ body {
   min-width: 0;
 }
 .kpi .lab {
-  margin: 0 0 4px; font-size: 10.5px; font-weight: 500;
+  margin: 0 0 4px; font-size: 12px; font-weight: 500;
   text-transform: uppercase; letter-spacing: .13em; color: var(--txt-3);
 }
 .kpi .val {
   margin: 0; font-size: 27px; font-weight: 700; letter-spacing: -.02em;
   font-variant-numeric: tabular-nums;
 }
-.kpi .note { margin: 2px 0 0; font-size: 11.5px; color: var(--txt-3); }
+.kpi .note { margin: 2px 0 0; font-size: 12px; color: var(--txt-2); }
 
 /* ---- panneaux ---- */
 section { margin-top: 22px; }
@@ -162,7 +162,7 @@ section { margin-top: 22px; }
   padding: 15px 18px; border-bottom: 1px solid var(--bord-fin);
 }
 .carte-tete h2 { margin: 0; font-size: 15.5px; font-weight: 600; }
-.carte-tete p { margin: 2px 0 0; font-size: 12px; color: var(--txt-3); max-width: 66ch; }
+.carte-tete p { margin: 2px 0 0; font-size: 12px; color: var(--txt-2); max-width: 66ch; }
 .carte-corps { padding: 16px 18px; }
 
 /* ---- filtres ---- */
@@ -208,7 +208,7 @@ select { flex: 0 1 220px; width: auto; }
 .tbl-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
 th {
-  text-align: left; font-size: 10.5px; font-weight: 600;
+  text-align: left; font-size: 12px; font-weight: 600;
   text-transform: uppercase; letter-spacing: .08em; color: var(--txt-3);
   padding: 10px 12px; border-bottom: 1px solid var(--bord-fin); white-space: nowrap;
 }
@@ -219,12 +219,12 @@ tbody tr { border-top: 1px solid var(--bord-fin); }
 .ligne-art:hover { background: var(--surface-2); }
 .ligne-art[aria-expanded="true"] { background: var(--vert-clair); }
 .nom-art { font-weight: 500; min-width: 15ch; }
-.nom-art .alt { display: block; font-size: 11.5px; color: var(--txt-3); margin-top: 1px; }
+.nom-art .alt { display: block; font-size: 12px; color: var(--txt-2); margin-top: 1px; }
 .prix-ref { font-weight: 600; }
-.fourch { font-size: 12px; color: var(--txt-3); }
+.fourch { font-size: 12px; color: var(--txt-2); }
 .badge {
   display: inline-block; border-radius: 999px; padding: 2px 9px;
-  font-size: 11px; font-weight: 500; white-space: nowrap;
+  font-size: 12px; font-weight: 500; white-space: nowrap;
 }
 .b-fam { background: var(--vert-clair); color: var(--fam-txt); }
 .b-mode { background: var(--ok-bg); color: var(--ok); }
@@ -233,22 +233,22 @@ tbody tr { border-top: 1px solid var(--bord-fin); }
 .b-orange { background: var(--orange); color: #fff; font-weight: 600; }
 .mes-liste { display: flex; flex-wrap: wrap; gap: 4px; max-width: 34ch; }
 .mes-tag {
-  font-size: 11px; background: var(--surface-2); border: 1px solid var(--bord);
+  font-size: 12px; background: var(--surface-2); border: 1px solid var(--bord);
   color: var(--txt-2); border-radius: 6px; padding: 1px 7px;
   font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 .detail td { background: var(--surface-2); padding: 0 12px 14px; }
 .detail-in { padding-top: 10px; }
 .detail h3 {
-  margin: 0 0 8px; font-size: 11px; font-weight: 600;
+  margin: 0 0 8px; font-size: 12px; font-weight: 600;
   text-transform: uppercase; letter-spacing: .1em; color: var(--txt-3);
 }
 .mini { width: 100%; border-collapse: collapse; }
-.mini th { padding: 6px 10px; font-size: 10px; }
+.mini th { padding: 6px 10px; font-size: 12px; }
 .mini td { padding: 6px 10px; font-size: 12.5px; border-top: 1px solid var(--bord-fin); }
 .meta-detail {
   display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px;
-  font-size: 12px; color: var(--txt-3);
+  font-size: 12px; color: var(--txt-2);
 }
 .meta-detail b { color: var(--txt-2); font-weight: 600; }
 .vide { padding: 34px 18px; text-align: center; }
@@ -257,7 +257,7 @@ tbody tr { border-top: 1px solid var(--bord-fin); }
   display: inline-flex; align-items: center; justify-content: center; color: var(--txt-3);
 }
 .vide p { margin: 10px 0 0; font-size: 13px; color: var(--txt-2); font-weight: 500; }
-.vide span { font-size: 12px; color: var(--txt-3); }
+.vide span { font-size: 12px; color: var(--txt-2); }
 
 /* ---- grilles m2 ---- */
 .grilles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
@@ -271,7 +271,7 @@ tbody tr { border-top: 1px solid var(--bord-fin); }
 }
 .grille-tete h3 { margin: 0; font-size: 13.5px; font-weight: 600; }
 .grille-tete .m2 {
-  margin-left: auto; font-size: 11.5px; font-weight: 600; color: var(--orange);
+  margin-left: auto; font-size: 12px; font-weight: 600; color: var(--orange);
   font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 .grille-tete svg { width: 15px; height: 15px; color: var(--vert); flex: none; }
@@ -283,7 +283,7 @@ tbody tr { border-top: 1px solid var(--bord-fin); }
 .barre .pr { font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .barre .jauge { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--bord-fin); overflow: hidden; }
 .barre .jauge i { display: block; height: 100%; background: var(--orange); border-radius: 2px; }
-.barre .sous { grid-column: 1 / -1; font-size: 11px; color: var(--txt-3); font-variant-numeric: tabular-nums; }
+.barre .sous { grid-column: 1 / -1; font-size: 12px; color: var(--txt-2); font-variant-numeric: tabular-nums; }
 
 /* ---- methode ---- */
 .methode { font-size: 13px; color: var(--txt-2); }
@@ -301,7 +301,7 @@ tbody tr { border-top: 1px solid var(--bord-fin); }
 }
 footer {
   margin: 26px 0 30px; padding-top: 14px; border-top: 1px solid var(--bord);
-  font-size: 11.5px; color: var(--txt-3);
+  font-size: 12px; color: var(--txt-2);
   display: flex; gap: 10px; flex-wrap: wrap; justify-content: space-between;
 }
 @media (max-width: 760px) {
@@ -385,7 +385,7 @@ footer {
         <p>Aucun article ne correspond</p>
         <span>Élargissez la recherche ou retirez les filtres.</span>
       </div>
-      <div class="carte-corps" id="pied" style="border-top:1px solid var(--bord-fin);color:var(--txt-3);font-size:12px"></div>
+      <div class="carte-corps" id="pied" style="border-top:1px solid var(--bord-fin);color:var(--txt-2);font-size:12px"></div>
     </div>
   </section>
 
@@ -595,10 +595,10 @@ function ligneArticle(a) {
     '<td><span class="badge b-fam">' + esc((FAM[a.f] || {}).nom || a.f) + '</span></td>' +
     '<td class="num"><span class="prix-ref">' + ar(p && p.ref) + '</span><br>' + badgeSrc + '</td>' +
     '<td class="num fourch">' + (p ? fmt(p.min) + ' – ' + fmt(p.max) : '—') +
-      '<br>' + (p ? '<span style="color:var(--txt-3)">' + p.n + (p.n > 1 ? ' prix relevés' : ' prix relevé') + '</span>' : '') + '</td>' +
+      '<br>' + (p ? '<span style="color:var(--txt-2)">' + p.n + (p.n > 1 ? ' prix relevés' : ' prix relevé') + '</span>' : '') + '</td>' +
     '<td class="num col-qte">' + fmt(a.qte) + '</td>' +
     '<td>' + (a.mesures.length ? '<div class="mes-liste">' + tags + '</div>'
-                               : '<span style="color:var(--txt-3);font-size:12px">aucune dimension saisie</span>') + '</td>' +
+                               : '<span style="color:var(--txt-2);font-size:12px">aucune dimension saisie</span>') + '</td>' +
     '<td class="num col-ca">' + fmt(a.ca) + '</td>' +
     '<td class="num col-cl">' + fmt(a.cl) + '</td>' +
     '</tr>' + (ouvert ? detailArticle(a) : '');
@@ -614,12 +614,12 @@ function detailArticle(a) {
         '<tr><td>' + esc(m.l) + '</td>' +
         '<td class="num">' + m.n + '</td>' +
         '<td class="num" style="font-weight:600">' + ar(m.p && m.p.ref) + '</td>' +
-        '<td class="num" style="color:var(--txt-3)">' + (m.p ? fmt(m.p.min) + ' – ' + fmt(m.p.max) : '—') + '</td>' +
+        '<td class="num" style="color:var(--txt-2)">' + (m.p ? fmt(m.p.min) + ' – ' + fmt(m.p.max) : '—') + '</td>' +
         '<td class="num">' + (m.s ? m.s.toFixed(2).replace('.', ',') + ' m²' : '—') + '</td>' +
         '<td class="num">' + (m.m2 ? fmt(m.m2) : '—') + '</td>' +
         '<td><span class="badge b-neutre">' + esc({ nom: 'nom de l\'article', perso: 'personnalisation', notes: 'notes de commande' }[m.src] || m.src || '—') + '</span></td></tr>').join('') +
       '</tbody></table></div>'
-    : '<p style="margin:0;color:var(--txt-3);font-size:12.5px">Aucune dimension n\'a été saisie pour cet article : ' +
+    : '<p style="margin:0;color:var(--txt-2);font-size:12.5px">Aucune dimension n\'a été saisie pour cet article : ' +
       'ni dans son nom, ni dans la personnalisation, ni dans les notes de commande.</p>';
 
   const meta = [
@@ -685,11 +685,11 @@ function construitFiches() {
       '<td class="nom-art">' + esc(fi.nom) + (fi.mesure ? '<span class="alt">' + esc(fi.mesure) + '</span>' : '') + '</td>' +
       '<td><span class="badge b-fam">' + esc(fi.familleNom) + '</span></td>' +
       '<td class="num" style="font-weight:600">' + ar(fi.prixVente) + '</td>' +
-      '<td class="num">' + (prat ? ar(prat.prix.ref) + '<br><span style="font-size:11px;color:var(--txt-3)">' +
+      '<td class="num">' + (prat ? ar(prat.prix.ref) + '<br><span style="font-size:12px;color:var(--txt-2)">' +
         esc(prat.nom) + '</span>' : '—') + '</td>' +
       '<td class="num">' + (ecart == null ? '—' :
         '<span class="badge ' + cl + '">' + (ecart > 0 ? '+' : '') + fmt(ecart) + '</span>') + '</td>' +
-      '<td class="num">' + (fi.prixAchat ? ar(fi.prixAchat) : '<span style="color:var(--txt-3)">non saisi</span>') + '</td>' +
+      '<td class="num">' + (fi.prixAchat ? ar(fi.prixAchat) : '<span style="color:var(--txt-2)">non saisi</span>') + '</td>' +
       '<td class="num">' + (fi.prixAchat ? ar(fi.marge) : '—') + '</td>' +
       '<td class="num">' + fmt(fi.stock) + '</td>' +
       '</tr>';

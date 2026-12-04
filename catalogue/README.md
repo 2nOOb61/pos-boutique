@@ -97,5 +97,13 @@ Ce dossier est **hors du périmètre Apps Script** : `.claspignore` l'exclut, do
 
 La **page du POS**, elle, est du front : elle part sur GitHub Pages par un
 simple `git push origin main`, sans `clasp push` ni `clasp deploy` puisque
-aucune action GAS n'a été ajoutée. Lot livré avec `APP_VERSION 248`,
-`CACHE_NAME v248` et `?v=20261127-catalogue-prix-mesures`.
+aucune action GAS n'a été ajoutée. Lot livré avec `APP_VERSION 249`,
+`CACHE_NAME v249` et `?v=20261204-catalogue-lisibilite`.
+
+## Lisibilité
+
+Les deux pages respectent un plancher de **12px** (`text-xs`, le plus petit
+cran de `CLAUDE.md`) sur tout texte fonctionnel, et le texte de contenu est
+en `stone-500` (#78716c, 4,80:1 sur blanc) et non `stone-400` (#a8a29e,
+2,52:1, sous le seuil WCAG AA). `stone-400` ne reste que sur les micro-labels
+en capitales que `CLAUDE.md` impose ainsi, les icônes et les placeholders.
