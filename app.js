@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '249 · 2026-12-04';
+const APP_VERSION = '250 · 2026-12-04';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -803,7 +803,7 @@ function showPage(id, btn, bnavBtn) {
   if (id==='perf')         { _ensureDossierLinks(); renderPerf(); if (APPS_SCRIPT_URL) _loadTachesQuietly().then(() => { _ensureDossierLinks(); renderPerf(); }).catch(()=>{}); }
   if (id==='depenses')     { renderDepenses(); if (APPS_SCRIPT_URL) Promise.all([loadDepensesFromScript(), loadDossiers()]).then(() => renderDepenses()).catch(()=>renderDepenses()); }
   if (id==='catalogue')    { renderCatalogue();
-    if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadReservationsFromScript()])
+    if (APPS_SCRIPT_URL) Promise.all([loadSalesFromScript(), loadCommandesFromScript(), loadReservationsFromScript()])
       .then(() => { _catCache = null; renderCatalogue(); }).catch(()=>{}); }
   if (id==='matieres')     { renderMatieres(); if (APPS_SCRIPT_URL) Promise.all([loadMatieresFromScript(), loadMouvementsMatieresFromScript()]).then(() => renderMatieres()).catch(()=>renderMatieres()); }
   if (id==='achats')       { _ensureDossierLinks(); renderAchats(); if (APPS_SCRIPT_URL) Promise.all([loadDossiers(), _loadTachesQuietly(), loadDemandesAchatFromScript()]).then(() => { _ensureDossierLinks(); renderAchats(); }).catch(()=>renderAchats()); }
@@ -32323,10 +32323,38 @@ function catToggleArticle(id) {
   renderCatalogue();
 }
 
-function catRecalculer() {
+/** Recharge ventes, commandes, réservations et produits depuis le serveur,
+ *  puis recalcule. Le nom reste `catRecalculer` (point d'entrée public), mais
+ *  le bouton va désormais chercher les données au lieu de se contenter de ce
+ *  qui est déjà en mémoire. Sans serveur configuré, recalcule sur place. */
+async function catRecalculer(btn) {
+  const b = btn || document.getElementById('catRefreshBtn');
+  const avant = b ? b.innerHTML : null;
+  if (b) {
+    b.disabled = true; b.style.opacity = '.6'; b.style.cursor = 'wait';
+    b.textContent = 'Actualisation…';
+  }
+  let echec = false;
+  try {
+    if (APPS_SCRIPT_URL) {
+      await Promise.all([
+        loadSalesFromScript(), loadCommandesFromScript(),
+        loadReservationsFromScript(), loadProductsFromScript(),
+      ]);
+    }
+  } catch (e) {
+    echec = true;
+    console.warn('catRecalculer : rechargement partiel', e);
+  }
   _catCache = null;
   renderCatalogue();
-  showToast('Catalogue recalculé', 'success');
+  if (b) {
+    b.disabled = false; b.style.opacity = ''; b.style.cursor = 'pointer';
+    b.innerHTML = avant;
+  }
+  if (echec)              showToast('Serveur injoignable : catalogue recalculé sur les données locales', 'warning');
+  else if (APPS_SCRIPT_URL) showToast('Catalogue actualisé depuis le serveur', 'success');
+  else                      showToast('Catalogue recalculé', 'success');
 }
 
 /* ---------- rendu ---------- */

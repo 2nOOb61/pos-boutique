@@ -47,6 +47,13 @@ appel GAS propre, aucune colonne, aucune feuille. Trois vues : Articles
 (dépliables sur leurs mesures), Grilles de mesures, Fiches Produits ; plus un
 export CSV de ce qui est filtré à l'écran.
 
+À l'ouverture, la page recharge ventes, commandes et réservations depuis le
+serveur avant de recalculer. Le bouton **Actualiser** fait de même à la
+demande (produits compris) : il va chercher les données, il ne se contente
+pas de ce qui est déjà en mémoire. Un article n'entre au catalogue qu'une
+fois **vendu ou commandé** au moins une fois ; l'onglet Fiches Produits, lui,
+lit la feuille `Produits` et montre donc aussi les articles jamais vendus.
+
 ⚠️ **Le module `CATALOGUE PRIX & MESURES` d'`app.js` double volontairement
 `mesures.js` et `familles.js`** (préfixe `_cat`, `app.js` n'a pas de système de
 modules). Les deux copies doivent rester identiques : une règle ajoutée d'un
@@ -98,7 +105,7 @@ Ce dossier est **hors du périmètre Apps Script** : `.claspignore` l'exclut, do
 La **page du POS**, elle, est du front : elle part sur GitHub Pages par un
 simple `git push origin main`, sans `clasp push` ni `clasp deploy` puisque
 aucune action GAS n'a été ajoutée. Lot livré avec `APP_VERSION 249`,
-`CACHE_NAME v249` et `?v=20261204-catalogue-lisibilite`.
+`CACHE_NAME v250` et `?v=20261204-catalogue-actualisation`.
 
 ## Lisibilité
 
