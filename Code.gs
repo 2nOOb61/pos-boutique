@@ -1919,55 +1919,148 @@ function _jourFr_(iso) {
   return m ? (m[3] + '/' + m[2] + '/' + m[1]) : (String(iso || '') || 'sans date');
 }
 
-// ── Suivi BAT (épreuves) ───────────────────────────────────
+// ── Suivi BAT (épreuves) ─────────────────────────
 // UPSERT par ID : un même BAT est mis à jour au fil de son cycle
-// (à envoyer → envoyé client → validé / retour). 16 colonnes = BAT_HEADERS_.
+// (à envoyer → envoyé client → validé / retour). 22 colonnes = BAT_HEADERS_.
+//
+// FUSION, et non écrasement : deux postes vivent sur le MÊME round. La PAO le crée,
+// monte ses fichiers sur Drive (reprise jusqu'à plusieurs minutes plus tard) et pointe
+// le retour physique ; le commercial marque « envoyé au client », « validé » ou saisit
+// les retours. Chaque poste envoyait TOUTE sa copie locale, parfois périmée : la reprise
+// d'upload de la PAO réécrivait alors « à envoyer » sur un BAT que le commercial venait
+// de marquer envoyé ou validé — la mise à jour du commercial disparaissait sans trace.
+// Trois règles : un champ vide n'efface jamais une valeur déjà posée, le statut ne
+// RECULE pas dans le cycle, les fichiers des deux copies sont réunis. La ligne fusionnée
+// est renvoyée pour que le poste appelant adopte tout de suite l'état réel.
+var BAT_STATUS_RANK_ = { '':0, a_envoyer:1, envoye_client:2, retour:3, valide:3 };
+
+function _batTxt_(v) { return (v === undefined || v === null) ? '' : String(v); }
+// Un champ vide ne chasse pas une valeur déjà enregistrée par un autre poste.
+function _batKeep_(incoming, existing) {
+  const v = _batTxt_(incoming);
+  return v !== '' ? v : _batTxt_(existing);
+}
+// Union dédupliquée des fichiers d'épreuve (même clé que le client : viewUrl/dlUrl/name).
+function _batUnionFiles_(a, b) {
+  const out = [], seen = {};
+  [].concat(a || [], b || []).forEach(function (f) {
+    if (!f) return;
+    const key = String(f.viewUrl || f.dlUrl || f.name || '');
+    if (!key || seen[key]) return;
+    seen[key] = true; out.push(f);
+  });
+  return out;
+}
+
 function handleAddBat(data) {
   const b = data.bat;
   if (!b || !b.id) return { ok:false, error:'BAT invalide' };
-  const ss = getSS();
-  const sh = ss.getSheetByName(SHEET_BATS) || ensureSheet(ss, SHEET_BATS, BAT_HEADERS_);
 
-  // Colonne Files (17) ajoutée après coup (multi-images) : les feuilles créées
-  // avant n'ont que 16 colonnes → poser l'en-tête manquant plutôt que d'insérer
-  // une colonne (réutilise le schéma de Total_Virement des arrêts de caisse).
-  if (sh.getLastColumn() < 17) sh.getRange(1, 17).setValue('Files');
-  // Colonne Kind (18) ajoutée après coup (Simulation / BAT) : même schéma de patch
-  // d'en-tête que Files, pour ne pas décaler les lignes existantes.
-  if (sh.getLastColumn() < 18) sh.getRange(1, 18).setValue('Kind');
-  // Colonnes 19-22 : retour de l'épreuve PHYSIQUE signée (date, qui l'a pointée,
-  // qui l'a rapportée, et les modifications relevées dessus). Même schéma de patch
-  // d'en-tête : une feuille existante gagne les colonnes sans décaler ses lignes.
-  if (sh.getLastColumn() < 22) {
-    sh.getRange(1, 19, 1, 4).setValues([['RetourPhysiqueAt','RetourPhysiquePar','RetourPhysiqueRecu','RetourPhysiqueModifs']]);
-  }
+  // Lire puis réécrire la ligne doit être indivisible : sans cela deux postes qui
+  // sauvent le même round à la même seconde se marchent dessus (ou créent deux lignes
+  // pour un même ID, ce qui fait clignoter l'état d'un poste à l'autre).
+  const lock = LockService.getScriptLock();
+  try { lock.waitLock(20000); } catch (e) { return { ok:false, error:'Système occupé, réessayez' }; }
+  try {
+    const ss = getSS();
+    const sh = ss.getSheetByName(SHEET_BATS) || ensureSheet(ss, SHEET_BATS, BAT_HEADERS_);
 
-  let filesJson = '';
-  try { filesJson = JSON.stringify(Array.isArray(b.files) ? b.files : []); } catch (_) { filesJson = '[]'; }
-  const row = [
-    String(b.id), String(b.dossierId || ''), String(b.numeroDossier || ''),
-    Number(b.version) || 1, String(b.status || ''), String(b.retours || ''),
-    String(b.fileName || ''), String(b.fileUrl || ''), String(b.fileDlUrl || ''), String(b.fileType || ''),
-    String(b.createdBy || ''), String(b.createdAt || ''),
-    String(b.sentBy || ''), String(b.sentAt || ''),
-    String(b.decidedBy || ''), String(b.decidedAt || ''),
-    filesJson,
-    (b.kind === 'simulation' ? 'simulation' : 'bat'),
-    String(b.retourPhysiqueAt || ''), String(b.retourPhysiquePar || ''),
-    String(b.retourPhysiqueRecu || ''), String(b.retourPhysiqueModifs || '')
-  ];
-  const last = sh.getLastRow();
-  if (last > 1) {
-    const ids = sh.getRange(2, 1, last - 1, 1).getValues();
-    for (let i = 0; i < ids.length; i++) {
-      if (String(ids[i][0]) === String(b.id)) {
-        sh.getRange(i + 2, 1, 1, row.length).setValues([row]);   // mise à jour de la ligne existante
-        return { ok:true, id:b.id, updated:true };
-      }
+    // Colonne Files (17) ajoutée après coup (multi-images) : les feuilles créées
+    // avant n'ont que 16 colonnes → poser l'en-tête manquant plutôt que d'insérer
+    // une colonne (réutilise le schéma de Total_Virement des arrêts de caisse).
+    if (sh.getLastColumn() < 17) sh.getRange(1, 17).setValue('Files');
+    // Colonne Kind (18) ajoutée après coup (Simulation / BAT) : même schéma de patch
+    // d'en-tête que Files, pour ne pas décaler les lignes existantes.
+    if (sh.getLastColumn() < 18) sh.getRange(1, 18).setValue('Kind');
+    // Colonnes 19-22 : retour de l'épreuve PHYSIQUE signée (date, qui l'a pointée,
+    // qui l'a rapportée, et les modifications relevées dessus). Même schéma de patch
+    // d'en-tête : une feuille existante gagne les colonnes sans décaler ses lignes.
+    if (sh.getLastColumn() < 22) {
+      sh.getRange(1, 19, 1, 4).setValues([['RetourPhysiqueAt','RetourPhysiquePar','RetourPhysiqueRecu','RetourPhysiqueModifs']]);
     }
+
+    // Ligne déjà présente pour ce BAT (upsert par ID) + son contenu actuel.
+    let rowIndex = 0, prev = null;
+    const last = sh.getLastRow();
+    if (last > 1) {
+      const ids = sh.getRange(2, 1, last - 1, 1).getValues();
+      for (let i = 0; i < ids.length; i++) {
+        if (String(ids[i][0]) === String(b.id)) { rowIndex = i + 2; break; }
+      }
+      if (rowIndex) prev = sh.getRange(rowIndex, 1, 1, BAT_HEADERS_.length).getValues()[0];
+    }
+
+    // ── Décision du client : le cycle n'est pas réversible ─────────
+    // Une copie périmée (« à envoyer ») ne peut pas annuler une décision déjà prise
+    // (« envoyé au client », « validé », « retours ») : statut, auteur, date et texte
+    // des retours forment un bloc qui ne bouge que vers l'avant.
+    const pStatus = prev ? _batTxt_(prev[4]) : '';
+    const nStatus = _batTxt_(b.status);
+    const takeDecision = !prev || (BAT_STATUS_RANK_[nStatus] || 0) >= (BAT_STATUS_RANK_[pStatus] || 0);
+    const status    = takeDecision ? (nStatus || pStatus)                        : pStatus;
+    const retours   = takeDecision ? _batKeep_(b.retours,   prev ? prev[5]  : '') : _batTxt_(prev[5]);
+    const decidedBy = takeDecision ? _batKeep_(b.decidedBy, prev ? prev[14] : '') : _batTxt_(prev[14]);
+    const decidedAt = takeDecision ? _batKeep_(b.decidedAt, prev ? prev[15] : '') : _batTxt_(prev[15]);
+
+    // Le retour de l'épreuve PAPIER se modifie en bloc (on peut vouloir vider les
+    // modifications relevées), mais un poste qui ne le connaît pas — date de retour
+    // vide — ne l'efface pas.
+    const retPhy = _batTxt_(b.retourPhysiqueAt) !== ''
+      ? [_batTxt_(b.retourPhysiqueAt), _batTxt_(b.retourPhysiquePar), _batTxt_(b.retourPhysiqueRecu), _batTxt_(b.retourPhysiqueModifs)]
+      : [_batTxt_(prev ? prev[18] : ''), _batTxt_(prev ? prev[19] : ''), _batTxt_(prev ? prev[20] : ''), _batTxt_(prev ? prev[21] : '')];
+
+    // Fichiers : union des metadata Drive connues des deux côtés → aucune pièce jointe
+    // ne disparaît parce qu'un poste ne l'avait pas encore vue.
+    let prevFiles = [];
+    if (prev && prev[16]) { try { const pf = JSON.parse(prev[16]); if (Array.isArray(pf)) prevFiles = pf; } catch (_) {} }
+    const files = _batUnionFiles_(prevFiles, Array.isArray(b.files) ? b.files : []);
+    let filesJson = '[]';
+    try { filesJson = JSON.stringify(files); } catch (_) { filesJson = '[]'; }
+
+    // Type d'épreuve : un poste qui ignore `kind` (version antérieure, champ perdu en
+    // route) ne doit pas transformer une Simulation en BAT — toute la phase du dossier
+    // en dépend. Sans valeur explicite, on garde celle déjà enregistrée.
+    const kind = (b.kind === 'simulation' || b.kind === 'bat')
+      ? b.kind
+      : (prev ? (String(prev[17] || '').toLowerCase() === 'simulation' ? 'simulation' : 'bat') : 'bat');
+
+    const row = [
+      String(b.id),
+      _batKeep_(b.dossierId,     prev ? prev[1]  : ''),
+      _batKeep_(b.numeroDossier, prev ? prev[2]  : ''),
+      Number(b.version) || (prev ? Number(prev[3]) || 1 : 1),
+      status, retours,
+      _batKeep_(b.fileName,  prev ? prev[6]  : ''),
+      _batKeep_(b.fileUrl,   prev ? prev[7]  : ''),
+      _batKeep_(b.fileDlUrl, prev ? prev[8]  : ''),
+      _batKeep_(b.fileType,  prev ? prev[9]  : ''),
+      _batKeep_(b.createdBy, prev ? prev[10] : ''),
+      _batKeep_(b.createdAt, prev ? prev[11] : ''),
+      _batKeep_(b.sentBy,    prev ? prev[12] : ''),
+      _batKeep_(b.sentAt,    prev ? prev[13] : ''),
+      decidedBy, decidedAt,
+      filesJson, kind,
+      retPhy[0], retPhy[1], retPhy[2], retPhy[3]
+    ];
+
+    if (rowIndex) sh.getRange(rowIndex, 1, 1, row.length).setValues([row]);   // mise à jour de la ligne existante
+    else          sh.appendRow(row);
+
+    // La ligne fusionnée repart avec la réponse : le poste appelant adopte l'état réel
+    // au lieu de continuer à afficher — et à repousser — sa copie périmée.
+    const out = {
+      id: row[0], dossierId: row[1], numeroDossier: row[2], version: row[3],
+      status: row[4], retours: row[5],
+      fileName: row[6], fileUrl: row[7], fileDlUrl: row[8], fileType: row[9], files: files,
+      createdBy: row[10], createdAt: row[11], sentBy: row[12], sentAt: row[13],
+      decidedBy: row[14], decidedAt: row[15], kind: kind,
+      retourPhysiqueAt: row[18], retourPhysiquePar: row[19],
+      retourPhysiqueRecu: row[20], retourPhysiqueModifs: row[21]
+    };
+    return { ok:true, id:b.id, updated: !!rowIndex, bat: out };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
   }
-  sh.appendRow(row);
-  return { ok:true, id:b.id };
 }
 
 function handleGetBats(data) {

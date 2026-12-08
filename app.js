@@ -1576,8 +1576,32 @@ async function syncBatToScript(b) {
   // Ne JAMAIS envoyer les fichiers en attente (base64) au serveur : URL géante (GET
   // ?payload) + Sheet alourdi. Seules les metadata Drive (b.files) sont persistées.
   const { pendingFiles, ...clean } = b;
-  try { await apiCall({ action: 'addBat', bat: clean }); }
-  catch (err) { console.warn('Sync BAT GAS:', err); _batRetryQueue.push(clean); }
+  let r = null;
+  try { r = await apiCall({ action: 'addBat', bat: clean }); }
+  catch (err) { console.warn('Sync BAT GAS:', err); r = null; }
+  // Tant que le serveur n'a pas CONFIRMÉ, le changement retourne en file d'attente :
+  // apiCall ne lançait pas d'exception (il renvoyait null, voire un faux « ok »), donc
+  // le `catch` ne servait jamais et une décision du commercial pouvait être perdue.
+  if (!r || !r.ok) { _batRetryQueue.push(clean); return; }
+  // Le serveur FUSIONNE (il ne gobe pas une copie périmée) et renvoie la ligne à jour :
+  // on l'adopte aussitôt, sinon ce poste continuerait d'afficher — et de repousser —
+  // son ancien état (la PAO réécrivant « à envoyer » sur un BAT déjà envoyé).
+  if (r.bat && r.bat.id) _batAdoptServer(r.bat);
+}
+// Remplace la copie locale d'un round par celle du serveur, en gardant les fichiers
+// encore en attente d'upload (base64) que le serveur ne connaît pas.
+function _batAdoptServer(sb) {
+  const i = bats.findIndex(x => String(x.id) === String(sb.id));
+  if (i < 0) return;
+  const local  = bats[i];
+  const merged = { ...sb, files: _batMergeFiles(local.files, sb.files) };
+  if (Array.isArray(local.pendingFiles) && local.pendingFiles.length) merged.pendingFiles = local.pendingFiles;
+  if (JSON.stringify(local) === JSON.stringify(merged)) return;
+  bats[i] = merged;
+  try { localStorage.setItem('pos-bats', JSON.stringify(bats)); } catch (_) {}
+  try { _refreshBatUi(merged.dossierId); } catch (_) {}
+  try { if (typeof _updateBatNavBadge === 'function') _updateBatNavBadge(); } catch (_) {}
+  try { if (document.getElementById('page-suivi-bat')?.classList.contains('active')) renderSuiviBat(); } catch (_) {}
 }
 let _batRetryQueue = [];
 function _flushBatQueue() {
@@ -5358,17 +5382,57 @@ async function apiCall(payload) {
 
   // ── ÉCRITURES : GET ?payload=JSON ───────────────────────
   // Apps Script lit e.parameter.payload dans doGet → pas de CORS
-  try {
-    const encoded = encodeURIComponent(JSON.stringify(payload));
-    const url = APPS_SCRIPT_URL + '?payload=' + encoded;
-    const res  = await fetch(url);
-    const text = await res.text();
-    try { return JSON.parse(text); }
-    catch(e) { return { ok: true }; }
-  } catch(e) {
-    console.warn('apiCall write error:', e.message);
-    return null;
+  //
+  // Écritures VÉRIFIÉES : une réponse illisible n'est PAS un succès. L'URL
+  // /macros/echo de Google est à usage unique et répond parfois une page HTML (404,
+  // quota, réseau faible) au lieu du JSON : c'était alors compté comme « ok », donc
+  // ni retenté ni signalé, et la mise à jour disparaissait en silence — c'est ainsi
+  // que « envoyé au client », « validé » ou les retours du commercial n'arrivaient
+  // jamais à la PAO. On ne le fait QUE pour les actions idempotentes (upsert par ID
+  // ou dédoublonnées côté serveur) : les rejouer ne crée aucun doublon.
+  const strictWrites = ['addBat', 'saveNotif'];
+  const strict = strictWrites.includes(payload.action);
+  const encoded = encodeURIComponent(JSON.stringify(payload));
+  // Payload trop long pour une URL (retours détaillés, beaucoup de fichiers d'épreuve) :
+  // au-delà de ~8 Ko l'URL est tronquée et l'écriture est perdue → passer en POST.
+  if (strict && encoded.length > 7000) {
+    try {
+      const res  = await fetch(APPS_SCRIPT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
+      });
+      const text = await res.text();
+      try { const j = JSON.parse(text); return (res.ok && j && j.ok) ? j : (j || null); }
+      catch(e) { return null; }
+    } catch(e) {
+      console.warn('apiCall POST (' + payload.action + ') :', e.message);
+      return null;
+    }
   }
+  for (let attempt = 0; attempt < (strict ? 2 : 1); attempt++) {
+    try {
+      // Cache-buster : URL neuve à chaque tentative (ne pas rejouer une /macros/echo
+      // déjà consommée, qui renverrait encore un 404).
+      const url = APPS_SCRIPT_URL + '?payload=' + encoded
+                + (strict ? '&_cb=' + Date.now() + '_' + attempt : '');
+      const res  = await fetch(url);
+      const text = await res.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch(e) {}
+      if (!strict) return json || { ok: true };
+      if (res.ok && json && json.ok) return json;            // écriture confirmée
+      if (attempt === 0) { await new Promise(r => setTimeout(r, 700)); continue; }
+      console.warn('écriture non confirmée (' + payload.action + ') : HTTP ' + res.status
+                   + ' ' + String(text).substring(0, 120));
+      return json || null;   // null = à rejouer par la file d'attente de l'appelant
+    } catch(e) {
+      if (strict && attempt === 0) { await new Promise(r => setTimeout(r, 700)); continue; }
+      console.warn('apiCall write error:', e.message);
+      return null;
+    }
+  }
+  return null;
 }
 
 // ── Le Sheet détient-il un mot de passe d'administrateur ? ──
@@ -11162,9 +11226,9 @@ function _flushNotifRetryQueue() {
   if (!APPS_SCRIPT_URL || !_notifRetryQueue.length) return;
   const batch = _notifRetryQueue.splice(0);
   batch.forEach(notif => {
-    apiCall({ action:'saveNotif', ...notif }).catch(() => {
-      _notifRetryQueue.push(notif); // remet en queue si toujours en échec
-    });
+    apiCall({ action:'saveNotif', ...notif })
+      .then(r => { if (!r || !r.ok) _notifRetryQueue.push(notif); })   // toujours pas passé → on garde
+      .catch(() => { _notifRetryQueue.push(notif); });
   });
 }
 
@@ -11185,9 +11249,12 @@ function _addNotification({ id, dossierId, numeroDossier, etapeCode, etapeLabel,
   _renderNotifBell();
   try { showNotifPopup(notif); _notifSound(); } catch(e) {} // pop-up immédiat pour l'action de l'utilisateur courant
   if (APPS_SCRIPT_URL) {
-    apiCall({ action:'saveNotif', ...notif }).catch(() => {
-      _notifRetryQueue.push(notif); // retry au prochain poll si échec
-    });
+    // apiCall ne lève pas d'exception : le seul `.catch()` ne voyait donc JAMAIS un
+    // envoi raté, et la notification était perdue sans être rejouée — la PAO
+    // n'apprenait pas que le commercial avait décidé. On teste la réponse.
+    apiCall({ action:'saveNotif', ...notif })
+      .then(r => { if (!r || !r.ok) _notifRetryQueue.push(notif); })
+      .catch(() => { _notifRetryQueue.push(notif); });
   }
 }
 
@@ -11196,7 +11263,14 @@ function _getNotifSince() {
   if (notifications.length) {
     // Timestamp de la plus récente notif locale — on récupère juste ce qui est plus récent
     const latest = notifications.reduce((max, n) => n.timestamp > max ? n.timestamp : max, '');
-    if (latest) return latest;
+    // Marge de 15 min : une notification retardée (file de reprise, poste hors ligne)
+    // arrive au Sheet APRÈS des notifications plus récentes. Calé pile sur le dernier
+    // horodatage connu, le delta la sautait définitivement — l'info du commercial
+    // n'atteignait jamais la PAO. Les doublons sont déjà filtrés par id à l'arrivée.
+    if (latest) {
+      const t = new Date(latest).getTime();
+      return isNaN(t) ? latest : new Date(t - 15 * 60 * 1000).toISOString();
+    }
   }
   // Première fois : 48h seulement (pas 7 jours qui charge trop)
   return new Date(Date.now() - 48 * 3600 * 1000).toISOString();
@@ -11227,6 +11301,7 @@ async function loadNotifsFromGAS(spawnPopups) {
 
 // ── POLLING AUTOMATIQUE : vérifie toutes les 30s sans intervention utilisateur ──
 
+let _batPollTick = 0;   // cadence du rafraîchissement BAT hors des pages qui l'affichent
 function _startNotifPolling() {
   if (_notifPollInterval) clearInterval(_notifPollInterval);
   _notifPollInterval = setInterval(async () => {
@@ -11240,12 +11315,23 @@ function _startNotifPolling() {
     _flushBatQueue();      // reprise sync BAT (metadata)
     _flushBatFilesQueue(); // reprise montée Drive des fichiers Simulation/BAT en attente
     if (document.hidden) return; // le reste (rendu, notifs) ne sert à rien onglet caché
-    // Suivi BAT : rafraîchir en direct si l'Attribution ou le tableau de bord est ouvert
-    if (APPS_SCRIPT_URL && document.getElementById('page-attribution')?.classList.contains('active')) {
-      loadBatsFromScript().then(() => { if (selectedDossier) _refreshBatUi(selectedDossier.id); }).catch(()=>{});
-    }
-    if (APPS_SCRIPT_URL && document.getElementById('page-suivi-bat')?.classList.contains('active')) {
-      loadBatsFromScript().then(() => renderSuiviBat()).catch(()=>{});
+    // Suivi BAT : l'état des épreuves doit suivre les décisions du commercial MÊME
+    // quand la PAO travaille ailleurs (caisse, production, commandes…). Les BAT
+    // n'étaient relus que sur les pages Attribution et Suivi BAT : le badge du menu
+    // restait à l'état d'avant et rien ne signalait un BAT revenu avec des retours à
+    // traiter tant que la PAO n'ouvrait pas elle-même le tableau de bord.
+    const _batAttrOpen = document.getElementById('page-attribution')?.classList.contains('active');
+    const _batPageOpen = document.getElementById('page-suivi-bat')?.classList.contains('active');
+    const _batConcerne = ['admin','commerciale','chef_atelier','pao','gestionnaire'].includes(currentUser?.role);
+    _batPollTick++;
+    // Toute la feuille BAT est relue à chaque fois : sur les pages qui l'affichent on
+    // garde les 30 s, ailleurs un passage toutes les 2 min suffit au badge et aux
+    // alertes sans charger le réseau des postes qui font autre chose.
+    if (APPS_SCRIPT_URL && (_batAttrOpen || _batPageOpen || (_batConcerne && _batPollTick % 4 === 0))) {
+      loadBatsFromScript().then(() => {
+        if (_batPageOpen) renderSuiviBat();
+        else if (_batAttrOpen && selectedDossier) _refreshBatUi(selectedDossier.id);
+      }).catch(()=>{});
     }
     // Retards de production : l'alerte doit partir même si personne n'a ouvert le
     // Suivi commande. Silencieux tant que dossiers/tâches ne sont pas chargés.
