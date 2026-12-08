@@ -379,6 +379,32 @@ let bats = [];            // suivi BAT (épreuves) : 1 entrée = 1 version de BA
 let nextId = 1;
 // Id GLOBALEMENT unique (timestamp + aléatoire) — évite les collisions entre postes/caissiers
 function _genUid(prefix){ return (prefix||'') + Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
+
+// ── A. IDENTITÉ DU GESTE, PAS DE LA LIGNE ──────────────────
+// Les ID métier (nextSaleId, nextEncId, nextArretId) sont des compteurs LOCAUX
+// à chaque poste : deux caissiers émettent tous les jours un « encaissement
+// n° 42 », et c'est normal. Ils ne peuvent donc pas servir à reconnaître un
+// rejeu — c'est pour ça que le serveur dédoublonnait sur le couple ID + caissier.
+//
+// `_opUid()` produit l'identifiant GLOBALEMENT unique qui manquait : empreinte
+// du poste + horodatage + aléa. Il voyage avec l'opération (il est persisté dans
+// la file hors ligne), si bien qu'un même geste rejoué trois fois porte trois
+// fois le MÊME uid — et le serveur n'écrit qu'une ligne. Deux encaissements
+// réellement distincts de 50 000 Ar portent, eux, deux uid différents : ils
+// restent deux encaissements.
+const _POSTE_ID = (function(){
+  try {
+    let v = localStorage.getItem('pos-poste-id');
+    if (!v) { v = Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
+              localStorage.setItem('pos-poste-id', v); }
+    return v;
+  } catch(_) { return 'tmp' + Math.random().toString(36).slice(2, 8); }
+})();
+let _opSeq = 0;
+function _opUid(prefix){
+  return (prefix || 'op') + '-' + _POSTE_ID + '-' + Date.now().toString(36)
+       + '-' + (++_opSeq).toString(36) + Math.random().toString(36).slice(2, 5);
+}
 let nextSaleId = 1;
 let nextArretId = 1;
 let nextEncId = 1;
@@ -677,6 +703,7 @@ async function doLogin() {
       ]).then(() => syncPendingOfflineSales().catch(() => {}))
         .then(() => _flushClibQueue().catch(() => {}))
         .then(() => _flushLivQueue().catch(() => {}))
+        .then(() => _flushEncQueue().catch(() => {}))
         .then(() => _flushReportQueue().catch(() => {}))
         .then(() => {
           saveData(); // Persister l'état fusionné
@@ -1235,6 +1262,7 @@ function recordSale(total, method, given, change, provider, ref, remise=0, accom
   });
   const subtotal = getSubtotal();
   const sale = {
+    uid: _opUid('sale'),   // identité du geste : un rejeu n'écrira pas deux ventes
     id: nextSaleId++,
     date: new Date().toISOString(),
     caissier: currentUser?.label || 'Caissier',
@@ -1379,6 +1407,7 @@ function _recordEncaissement(evt) {
   if (montant <= 0) return null;
   const e = {
     id:            nextEncId++,
+    uid:           _opUid('enc'),   // identité du geste (cf. _opUid) — le serveur dédoublonne là-dessus
     date:          evt.date || new Date().toISOString(),
     caissier:      evt.caissier || currentUser?.username || 'caissier',
     caissierLabel: evt.caissierLabel || currentUser?.label || currentUser?.username || 'Caissier',
@@ -1398,18 +1427,98 @@ function _recordEncaissement(evt) {
     localStorage.setItem('pos-encaissements', JSON.stringify(encaissements));
     localStorage.setItem('pos-nextEncId', String(nextEncId));
   } catch (_) {}
-  syncEncaissementToSheets(e);
+  _encSyncTrack(e, syncEncaissementToSheets(e));
   return e;
 }
 
-async function syncEncaissementToSheets(e) {
-  if (!APPS_SCRIPT_URL || !navigator.onLine) return;
-  try { await apiCall({ action: 'addEncaissement', encaissement: e }); }
-  catch (err) { console.warn('Sync encaissement GAS:', err); }
+// ── B (ordonnancement) — LE PAIEMENT PART AVANT LA CLÔTURE ─
+// Le serveur recalcule désormais le reste dû d'après SON journal. Or
+// l'encaissement partait sans qu'on l'attende, puis la clôture suivait : au
+// réseau lent, le serveur jugeait la clôture AVANT de connaître le paiement qui
+// la justifie, et la refusait à juste titre — pour une commande pourtant soldée.
+// On garde donc une trace des synchros d'encaissement en vol, par référence,
+// et toute écriture qui dépend du solde les attend d'abord. C'est le même
+// raisonnement que le verrou côté serveur : deux faits liés, un ordre à tenir.
+const _encSyncEnVol = new Map();   // refId → Set<Promise>
+function _encSyncTrack(e, promesse) {
+  if (!promesse || !e || !e.refId) return promesse;
+  const k = String(e.refId);
+  const set = _encSyncEnVol.get(k) || new Set();
+  set.add(promesse);
+  _encSyncEnVol.set(k, set);
+  promesse.finally(() => { set.delete(promesse); if (!set.size) _encSyncEnVol.delete(k); });
+  return promesse;
+}
+async function _encSyncAttendre(refId) {
+  const set = _encSyncEnVol.get(String(refId));
+  if (!set || !set.size) return;
+  try { await Promise.all([...set]); } catch (_) {}
 }
 
-// Clé stable d'un encaissement (dédup local ↔ serveur)
-function _encKey(e) { return String(e.caissier || '') + '|' + String(e.id || ''); }
+// Le serveur sérialise désormais les écritures d'argent : si un autre poste
+// écrit au même instant, il répond `busy` plutôt que d'écrire par-dessus. Ce
+// n'est pas un échec, c'est « repasse dans un instant » — et comme l'uid rend
+// le rejeu inoffensif, on peut réessayer sans risquer de compter deux fois.
+// C'est tout l'intérêt de l'idempotence : elle rend la reprise sûre.
+async function syncEncaissementToSheets(e) {
+  if (!APPS_SCRIPT_URL || !navigator.onLine) return;
+  for (let essai = 0; essai < 3; essai++) {
+    try {
+      const r = await apiCall({ action: 'addEncaissement', encaissement: e, uid: e.uid });
+      if (r && r.ok) return r;                       // écrit, ou rejeu reconnu
+      if (!r || !r.busy) {                           // refus net ou réponse illisible
+        if (r && r.error) console.warn('Encaissement refusé :', r.error);
+        if (essai === 2) return r;
+      }
+    } catch (err) { console.warn('Sync encaissement GAS:', err); }
+    await new Promise(res => setTimeout(res, 800 * (essai + 1)));
+  }
+  // Dernier recours : le journal local garde la trace, et le prochain
+  // _flushEncQueue (polling) la repoussera avec le MÊME uid.
+  _encQueuePush(e);
+}
+
+// File de reprise des encaissements — le journal local n'était jamais repoussé
+// vers le Sheet : un encaissement perdu en route ne l'était que côté serveur,
+// donc invisible du patron et absent de tout contrôle. L'uid rend ce rejeu sûr.
+const _ENC_QUEUE_KEY = 'pos-pending-encaissements';
+function _encQueueRead(){ try { return JSON.parse(localStorage.getItem(_ENC_QUEUE_KEY) || '[]'); } catch(e) { return []; } }
+function _encQueueWrite(q){ try { localStorage.setItem(_ENC_QUEUE_KEY, JSON.stringify(q.slice(-300))); } catch(e) {} }
+function _encQueuePush(e){
+  if (!e || !e.uid) return;
+  const q = _encQueueRead().filter(x => x && x.uid !== e.uid);
+  q.push(e); _encQueueWrite(q);
+}
+async function _flushEncQueue(){
+  if (!APPS_SCRIPT_URL || !navigator.onLine) return;
+  const q = _encQueueRead();
+  if (!q.length) return;
+  const restants = [];
+  for (const e of q) {
+    try {
+      const r = await apiCall({ action: 'addEncaissement', encaissement: e, uid: e.uid });
+      if (!(r && r.ok)) restants.push(e);
+    } catch(err) { restants.push(e); }
+  }
+  _encQueueWrite(restants);
+  const n = q.length - restants.length;
+  if (n > 0) { try { showToast(n + ' encaissement(s) synchronisé(s)', 'success'); } catch(_) {} }
+}
+
+// Clé stable d'un encaissement (dédup local ↔ serveur). L'uid, quand il existe,
+// identifie LE GESTE et traverse tout : c'est la meilleure clé. À défaut, le
+// couple caissier + ID — les ID seuls sont des compteurs locaux à chaque poste.
+function _encKey(e) {
+  if (e && e.uid) return 'u:' + String(e.uid);
+  return _encKeyCompo(e);
+}
+// Clé de repli, toujours calculable : elle permet de retrouver une ligne locale
+// écrite AVANT que les uid existent, alors que sa jumelle serveur en a reçu un.
+// Sans ce double appui, la fusion la prenait pour une ligne nouvelle et la
+// dupliquait dans le journal — soit exactement le défaut qu'on corrige.
+function _encKeyCompo(e) {
+  return String((e && e.caissier) || '') + '|' + String((e && e.id) || '');
+}
 
 // Charge les encaissements du serveur et les fusionne dans le journal local.
 // Admin = tous les caissiers (vue patron) ; autres = seulement les leurs.
@@ -1421,19 +1530,43 @@ async function loadEncaissementsFromScript() {
     if (!isAdmin) params.caissier = currentUser?.username || '';
     const r = await apiCall(params);
     if (!r || !r.ok || !Array.isArray(r.encaissements)) return;
-    const have = new Set(encaissements.map(_encKey));
-    let added = 0;
+    // Index des lignes locales pour pouvoir les RAFRAÎCHIR, et pas seulement
+    // décider de les ignorer : l'état de remise des fonds (cf. C) change APRÈS
+    // l'encaissement, et souvent depuis un autre poste. Un merge qui se contente
+    // d'écarter les doublons n'aurait jamais montré qu'un caissier a rendu sa caisse.
+    const parCle = new Map();
+    encaissements.forEach(e => {
+      if (!e) return;
+      parCle.set(_encKey(e), e);
+      parCle.set(_encKeyCompo(e), e);   // double appui : uid ET couple caissier+ID
+    });
+    let added = 0, maj = 0;
     r.encaissements.forEach(se => {
-      const k = _encKey(se);
-      if (have.has(k)) return;
+      const local = parCle.get(_encKey(se)) || parCle.get(_encKeyCompo(se));
+      if (local) {
+        // Le Sheet fait foi sur l'état des fonds — jamais sur le montant, qu'on
+        // ne réécrit pas ici (une divergence de montant est un vrai problème,
+        // pas quelque chose à écraser en silence).
+        const st = String(se.remiseStatut || '');
+        if (st && st !== String(local.remiseStatut || '')) {
+          local.remiseStatut = st; local.remiseLe = se.remiseLe || '';
+          local.remisePar = se.remisePar || ''; local.remiseRef = se.remiseRef || '';
+          maj++;
+        }
+        if (se.uid && !local.uid) { local.uid = se.uid; maj++; }
+        return;
+      }
       // Reconstituer une date ISO à partir de dd/MM/yyyy + HH:mm:ss (le local raisonne en ISO)
       let iso = se.date;
       const p = String(se.date || '').split('/');
       if (p.length === 3) iso = `${p[2]}-${p[1]}-${p[0]}T${se.time || '00:00:00'}`;
-      encaissements.push({ ...se, date: iso });
-      have.add(k); added++;
+      const nouveau = { ...se, date: iso };
+      encaissements.push(nouveau);
+      parCle.set(_encKey(nouveau), nouveau);
+      parCle.set(_encKeyCompo(nouveau), nouveau);
+      added++;
     });
-    if (added) { try { localStorage.setItem('pos-encaissements', JSON.stringify(encaissements)); } catch (_) {} }
+    if (added || maj) { try { localStorage.setItem('pos-encaissements', JSON.stringify(encaissements)); } catch (_) {} }
   } catch (e) { console.warn('load encaissements:', e); }
 }
 
@@ -1969,6 +2102,7 @@ function confirmFinalize() {
 function _doFinalize(r, method, given, change, provider, ref) {
   // Créer la vente complète
   const sale = {
+    uid: _opUid('sale'),   // identité du geste : un rejeu n'écrira pas deux ventes
     id:            nextSaleId++,
     date:          new Date().toISOString(),
     caissier:      r.caissier || currentUser?.username || 'caissier',
@@ -4298,6 +4432,10 @@ function initPWA() {
     try { _flushBatFilesQueue(); } catch(e) {} // reprise montée Drive des fichiers Simulation/BAT
     try { _flushClibQueue();     } catch(e) {} // courses libres saisies hors ligne
     try { _flushLivQueue();      } catch(e) {} // départs / retours marqués hors ligne
+    try { _flushEncQueue();      } catch(e) {} // encaissements dont l'écriture serveur a échoué
+    // Écritures historiques jamais remontées (antérieures à la file de reprise) :
+    // on se contente de les DÉTECTER, la remontée reste un geste explicite.
+    try { reconVerifier(true);   } catch(e) {}
     try { _flushReportQueue();   } catch(e) {} // reports de livraison saisis hors ligne
   });
   if (!navigator.onLine) document.getElementById('offlineBadge').classList.add('show');
@@ -4969,7 +5107,7 @@ async function syncPendingOfflineSales() {
     let ok = false;
     while (attempt < MAX_RETRIES && !ok) {
       try {
-        const r = await apiCall({ action: 'addSale', sale });
+        const r = await apiCall({ action: 'addSale', sale, uid: sale.uid });
         if (r && r.ok) { ok = true; }
         else if (attempt < MAX_RETRIES - 1) {
           await new Promise(res => setTimeout(res, Math.pow(2, attempt) * 1000)); // 1s, 2s, 4s
@@ -5319,7 +5457,7 @@ async function syncToAppsScript(sale) {
   } else {
     sale.caissier = currentUser ? currentUser.username : 'caissier';
   }
-  const r = await apiCall({ action: 'addSale', sale });
+  const r = await apiCall({ action: 'addSale', sale, uid: sale.uid });
   if (r && r.ok) {
     showToast(' Vente enregistrée dans Google Sheets ');
   } else {
@@ -8733,6 +8871,7 @@ function validerEncaissement() {
 
 function _doCmdFinalize(c, method, given, change, provider, ref, bankInfo) {
   const sale = {
+    uid: _opUid('sale'),   // identité du geste : un rejeu n'écrira pas deux ventes
     id:            nextSaleId++,
     date:          new Date().toISOString(),
     caissier:      c.caissier || currentUser?.username || 'caissier',
@@ -8854,7 +8993,9 @@ function definaliserCommande(id) {
   saveData();
   renderProducts(); renderStockTable(); renderStats(); renderCommandes(); updateCmdBadge();
   try { renderFinances(); } catch(e) {}
-  syncCmdUpdateToSheets(c);
+  // Réouverture d'une commande close : le serveur l'exige motivée (cf. E).
+  syncCmdUpdateToSheets(c, { reouvertureAssumee: true,
+    motif: 'Dé-finalisation admin pour correction de facture' });
   _addNotification({
     dossierId: c.dossierId || '', numeroDossier: c.numeroDossier || `CMD-${c.id}`,
     etapeCode: 'MODIF', etapeLabel: 'Facture dé-finalisée',
@@ -9314,7 +9455,12 @@ async function syncCommandeToSheets(cmd) {
     // Pièces jointes déjà sur Drive (metadata seulement, jamais le base64)
     attachments:     (cmd.attachments || []).filter(a => a && a.fileId),
   };
-  const r = await apiCall({ action: 'addCommande', commande: payload });
+  // L'uid voyage avec la commande : un rejeu (file hors ligne, réponse perdue)
+  // ne doit pas créer une deuxième commande, avec son deuxième dossier de
+  // production et son deuxième acompte à réclamer.
+  const uid = cmd.uid || (cmd.uid = _opUid('cmd'));
+  try { saveData(); } catch(_) {}
+  const r = await apiCall({ action: 'addCommande', commande: payload, uid });
   if (!r || !r.ok) {
     console.warn('Sync commande échouée:', r?.error || 'Connexion impossible');
     showToast('Commande enregistrée localement — sync GAS échouée', 'warning');
@@ -9407,9 +9553,59 @@ async function _flushCmdPhotoQueue() {
   }
 }
 
-async function syncCmdUpdateToSheets(cmd) {
-  if (!APPS_SCRIPT_URL) return;
-  await apiCall({ action: 'updateCommande', id: cmd.id, status: cmd.status, dateFinalisation: cmd.dateFinalisation || '', saleId: cmd.saleId || '', accompte: cmd.accompte, restant: cmd.restant, remarque: cmd.remarque || '', finaliseParUser: cmd.finaliseParUser || '', finaliseParLabel: cmd.finaliseParLabel || '' });
+// ── E. LE SERVEUR ARBITRE LA CLÔTURE, ON LUI DONNE DE QUOI JUGER ──────────
+// Le serveur ne recopie plus le statut qu'on lui transmet : il vérifie que la
+// commande existe, qu'elle n'est pas annulée, QUI la clôture, et il recalcule
+// lui-même le reste dû. Il faut donc lui envoyer l'identité du responsable, et
+// — quand on clôture une commande qui n'est pas soldée (paiement à la
+// livraison, créance assumée) — le dire explicitement avec un motif.
+//
+// `opts` : { resteAssume, motif, reouvertureAssumee }.
+// Un refus n'est plus silencieux : on le remonte à l'écran, et on ne laisse
+// pas l'app croire qu'elle a clos ce que le serveur a écarté.
+async function syncCmdUpdateToSheets(cmd, opts) {
+  if (!APPS_SCRIPT_URL) return { ok:false, error:'Hors ligne' };
+  const o   = opts || {};
+  const qui = cmd.finaliseParUser || currentUser?.username || '';
+  const payload = {
+    action: 'updateCommande', id: cmd.id, status: cmd.status,
+    uid: _opUid('cmdupd'),
+    dateFinalisation: cmd.dateFinalisation || '', saleId: cmd.saleId || '',
+    accompte: cmd.accompte,
+    // `restant` n'est plus transmis : le serveur le recalcule d'après le total
+    // et le journal des encaissements (cf. B). L'envoyer laissait croire que
+    // l'interface pouvait en décider.
+    remarque: cmd.remarque || '',
+    finaliseParUser: qui,
+    finaliseParLabel: cmd.finaliseParLabel || currentUser?.label || '',
+    by: currentUser?.username || ''
+  };
+  // Clôture d'une commande non soldée : on l'assume, avec un motif.
+  if (cmd.status === 'completed') {
+    const reste = _cmdReste(cmd);
+    if (reste > 0) {
+      payload.resteAssume = true;
+      payload.motif = o.motif || cmd.remarque || 'Solde à percevoir après livraison';
+    }
+  }
+  if (o.resteAssume)         { payload.resteAssume = true; payload.motif = o.motif || payload.motif || ''; }
+  if (o.reouvertureAssumee)  { payload.reouvertureAssumee = true; payload.motif = o.motif || payload.motif || ''; }
+
+  // Le serveur juge le solde sur SON journal : il doit avoir reçu les
+  // encaissements de cette commande avant qu'on lui demande de la clôturer.
+  await _encSyncAttendre(cmd.id);
+  const r = await apiCall(payload);
+  if (r && r.ok) {
+    // B : le solde que le serveur vient de calculer fait foi — on s'aligne
+    // dessus plutôt que de garder la valeur locale.
+    if (r.restant  != null) cmd.restant  = Number(r.restant)  || 0;
+    if (r.accompte != null) cmd.accompte = Number(r.accompte) || 0;
+    try { saveData(); } catch(_) {}
+  } else if (r && r.error) {
+    console.warn('updateCommande refusé:', r.error);
+    try { showToast(r.error, 'error'); } catch(_) {}
+  }
+  return r || { ok:false, error:'Connexion impossible' };
 }
 
 // Journalise une action côté client (édition / annulation directe d'une commande
@@ -19219,11 +19415,33 @@ function _livQueueWrite(q){ try { localStorage.setItem(_LIV_QUEUE_KEY, JSON.stri
 // sinon la ligne part en file et sera rejouée (l'UPSERT rend le rejeu inoffensif).
 function _livEcritOk(r){ return !!(r && r.ok && r.cle); }
 
+// Un REFUS n'est pas une panne. Depuis que le serveur contrôle lui-même ses
+// conditions (coursier nommé, montant récupéré déclaré — cf. D), il peut
+// répondre « non » en toute connaissance de cause. Mettre ce refus en file le
+// ferait rejouer indéfiniment, échouer autant de fois, et l'écran finirait par
+// montrer un état que le Sheet n'a jamais accepté. On distingue donc :
+//   • réponse avec `error`  → refus définitif : on le dit, on ne rejoue pas ;
+//   • pas de réponse lisible → écriture perdue : file d'attente, comme avant.
+function _livRefus(r){ return !!(r && r.ok === false && r.error && !r.busy); }
+
 async function _livSync(etat){
   if (!APPS_SCRIPT_URL) return false;
   try {
-    const r = await apiCall({ action:'saveLivraisonEtat', etat });
+    const r = await apiCall({ action:'saveLivraisonEtat', etat, uid: _opUid('liv') });
     if (_livEcritOk(r)) return true;
+    if (_livRefus(r)) {
+      showToast(r.error, 'error');
+      // L'état local reflétait un geste que le serveur écarte : on le retire
+      // pour ne pas laisser deux vérités à l'écran.
+      try {
+        const k = _livKey(etat.kind, etat.id);
+        delete livEtats[k]; _livSaveLocal();
+        livJournal = livJournal.filter(m => !(m.cle === k && m.ts === etat.timestamp));
+        _livJournalSaveLocal();
+        renderLivraisons(); _cmdRenderBodySafe();
+      } catch(e) {}
+      return false;
+    }
   } catch(e) {}
   const q = _livQueueRead().filter(x => _livKey(x.kind, x.id) !== _livKey(etat.kind, etat.id));
   q.push(etat); _livQueueWrite(q);
@@ -19235,15 +19453,19 @@ async function _flushLivQueue(){
   const q = _livQueueRead();
   if (!q.length) return;
   const restants = [];
+  let refuses = 0;
   for (const etat of q) {
     try {
-      const r = await apiCall({ action:'saveLivraisonEtat', etat });
-      if (!_livEcritOk(r)) restants.push(etat);
+      const r = await apiCall({ action:'saveLivraisonEtat', etat, uid: etat._uid || (etat._uid = _opUid('liv')) });
+      if (_livEcritOk(r)) continue;
+      if (_livRefus(r)) { refuses++; continue; }   // refus : on sort de la file
+      restants.push(etat);
     } catch(e) { restants.push(etat); }
   }
   _livQueueWrite(restants);
-  const n = q.length - restants.length;
+  const n = q.length - restants.length - refuses;
   if (n > 0) showToast(n + ' changement(s) de livraison synchronisé(s)', 'success');
+  if (refuses > 0) showToast(refuses + ' changement(s) refusé(s) par le serveur — à ressaisir', 'error');
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -19623,14 +19845,46 @@ function _livSetEtat(kind, id, statut, opts){
     coursier: (livEtats[key] || prec || {}).coursier || '', note: o.note || '',
     par: currentUser?.username || currentUser?.name || '' });
   _livJournalSaveLocal();
+  // D : le serveur a besoin de savoir s'il s'agit d'une course physique (il y
+  // exige un coursier nommé), et de ce que le coursier rapporte. Ces champs ne
+  // décrivent pas l'état terrain, ils décrivent l'argent : ils ne sont donc pas
+  // stockés dans `livEtats` (cache d'affichage) mais transmis au journal.
   _livSync({ kind: String(kind), id: String(id), statut,
              ref: o.ref || prec.ref || '', client: o.client || prec.client || '',
              coursier: (livEtats[key] || {}).coursier || '',
              depart: (livEtats[key] || {}).depart || '',
              retour: (livEtats[key] || {}).retour || '',
+             mode: o.mode || '',
+             montantRecupere: o.montantRecupere != null ? o.montantRecupere : null,
+             fondsRemis: !!o.fondsRemis,
+             fondsRemisPar: o.fondsRemisPar || '',
              note: o.note || '', par: currentUser?.username || currentUser?.name || '',
              timestamp: now });
   return livEtats[key] || null;
+}
+
+// ── D. PAS DE DÉPART ANONYME, PAS DE RETOUR MUET ───────────
+// Le serveur refuse désormais un départ en livraison sans coursier nommé, et une
+// livraison physique dont on ne déclare pas ce que le coursier a récupéré. On
+// demande donc ces deux informations AU MOMENT DU GESTE, là où l'opérateur les
+// connaît — plutôt que de laisser l'écriture partir et échouer.
+function _livDemandeCoursier(suggestion) {
+  const nom = String(window.prompt(
+    'Qui emporte ces courses ?\n\nNom du coursier responsable (obligatoire) :',
+    suggestion || '') || '').trim();
+  if (!nom) { showToast('Départ annulé : un coursier doit être nommé', 'error'); return null; }
+  return nom;
+}
+
+// Ce que le coursier rapporte. `null` = l'opérateur a renoncé, on n'écrit rien.
+function _livDemandeRecupere(r, reste) {
+  const saisie = window.prompt(
+    r.client + ' — solde dû ' + fmt(reste) + '.\n\n'
+    + 'Combien le coursier a-t-il récupéré ?\n(0 si rien n\'a été perçu)', String(reste));
+  if (saisie === null) return null;
+  const v = Math.max(0, Number(String(saisie).replace(/[^0-9.]/g, '')) || 0);
+  if (v > reste) { showToast('Montant récupéré supérieur au solde dû', 'error'); return null; }
+  return v;
 }
 
 // Somme déjà encaissée par commande, en UN seul passage du journal. `_cmdReste()`
@@ -21249,11 +21503,20 @@ function _delivRenderBody() {
 function delivMarkDepart(coursier, silent){
   const rows = _delivSelRows();
   if (!rows.length) { if (!silent) showToast("Cochez d'abord les courses parties", 'error'); return 0; }
+  // D : une course qui sort du magasin a un responsable nommé. Sans lui, le
+  // serveur refuse l'écriture — autant le demander ici, une fois pour le lot.
+  let nom = String(coursier || _ficheOpts.livreur || '').trim();
+  if (!nom) {
+    if (silent) { showToast('Départ non enregistré : nommez le coursier', 'error'); return 0; }
+    nom = _livDemandeCoursier(_ficheOpts.livreur);
+    if (!nom) return 0;
+    _ficheOpts.livreur = nom;   // le lot suivant partira avec le même, par défaut
+  }
   let n = 0;
   rows.forEach(r => {
     if (r.livStatut === 'EN_LIVRAISON') return;            // déjà en route
     _livSetEtat(r.kind, r.id, 'EN_LIVRAISON',
-      { ref:r.ref, client:r.client, coursier: coursier || _ficheOpts.livreur || '' });
+      { ref:r.ref, client:r.client, coursier: nom, mode: r.mode });
     n++;
   });
   if (!silent) {
@@ -21275,11 +21538,20 @@ function delivMarkLivree(){
   const rows = _delivSelRows();
   if (!rows.length) { showToast("Cochez d'abord les courses livrées", 'error'); return 0; }
   let n = 0;
-  rows.forEach(r => {
-    if (r.livStatut === 'LIVREE') return;                  // déjà livrée
-    _livSetEtat(r.kind, r.id, 'LIVREE', { ref:r.ref, client:r.client });
+  for (const r of rows) {
+    if (r.livStatut === 'LIVREE') continue;                // déjà livrée
+    // D : sur une livraison physique encore due, on déclare ce que le coursier
+    // a rapporté. Le solde ne peut pas rester une question ouverte.
+    const reste = _delivReste(r);
+    let recup = null;
+    if (r.mode === 'livraison' && reste > 0) {
+      recup = _livDemandeRecupere(r, reste);
+      if (recup === null) continue;                        // renoncé : on n'écrit rien
+    }
+    _livSetEtat(r.kind, r.id, 'LIVREE',
+      { ref:r.ref, client:r.client, mode: r.mode, montantRecupere: recup });
     n++;
-  });
+  }
   // Une course livrée sort des vues « en cours » : la laisser cochée afficherait
   // une barre de sélection au-dessus d'un tableau qui ne la contient plus.
   rows.forEach(r => _delivSel.delete(_delivSelKey(r)));
@@ -21314,9 +21586,15 @@ function delivMarkRemis(kind, id){
   const r = _delivBuildRows().find(x => x.kind === kind && String(x.id) === String(id));
   if (!r) return;
   if (r.livStatut === 'LIVREE'){ showToast('Cette course est déjà pointée livrée', 'info'); return; }
-  _livSetEtat(kind, id, 'LIVREE', { ref:r.ref, client:r.client });
-  _delivSel.delete(_delivSelKey(r));
   const reste = _delivReste(r);
+  let recup = null;
+  if (r.mode === 'livraison' && reste > 0) {
+    recup = _livDemandeRecupere(r, reste);
+    if (recup === null) return;                            // renoncé : rien n'est écrit
+  }
+  _livSetEtat(kind, id, 'LIVREE',
+    { ref:r.ref, client:r.client, mode: r.mode, montantRecupere: recup });
+  _delivSel.delete(_delivSelKey(r));
   showToast(r.client + ' — ' + (r.mode === 'livraison' ? 'livrée' : 'remise au client')
     + (reste > 0 ? ' · reste ' + fmt(reste) + ' à encaisser' : ' · soldée'), 'success');
   closeDrawers(); renderLivraisons(); _cmdRenderBodySafe();
@@ -27835,6 +28113,95 @@ function _encNature(e) {
 // Basé UNIQUEMENT sur le journal d'encaissements (argent physiquement reçu),
 // ≠ CA engagé du Contrôle financier. Répond à : « combien est réellement rentré
 // en caisse, et quelle part est un acompte du jour vs un solde de livraison ? »
+// ── C. REMISE DES FONDS À LA COMPTABILITÉ ──────────────────
+// Le journal des encaissements répondait à « qui a encaissé, comment, combien ».
+// Il ne répondait pas à la question qui compte pour un patron : « est-ce que
+// l'argent est arrivé ? ». Entre l'encaissement et la comptabilité, l'espèce
+// dort dans une poche — celle d'un caissier en fin de poste, celle d'un coursier
+// rentré de tournée — et c'est là qu'elle se perd.
+//
+// Un encaissement naît donc EN_CAISSE et ne devient REMIS que par un geste
+// explicite, horodaté, nominatif, contre une référence de bordereau. Un manque
+// constaté se dit ECART : c'est une information comptable, pas un échec à taire.
+// Le serveur refuse une remise sans responsable, et un écart sans motif.
+function _encRemiseStatut(e) {
+  const st = String((e && e.remiseStatut) || '').toUpperCase();
+  // Une ligne écrite avant ces colonnes n'a pas de statut : on ne la déclare
+  // pas remise pour autant. Le doute profite au contrôle, pas au confort.
+  return (st === 'REMIS' || st === 'ECART') ? st : 'EN_CAISSE';
+}
+
+// Clé d'identification d'un encaissement pour le serveur : l'uid quand on l'a,
+// sinon le couple ID + caissier — les ID seuls sont des compteurs locaux à
+// chaque poste et ne désignent donc pas une écriture.
+function _encRefServeur(e) {
+  return { uid: (e && e.uid) || '', id: (e && e.id), caissier: (e && e.caissier) || '' };
+}
+
+// Remise des fonds d'un caissier, sur la période affichée.
+async function encRemettre(nomCaissier) {
+  if (!APPS_SCRIPT_URL) { showToast('Connexion au Sheet requise pour enregistrer une remise', 'error'); return; }
+  const range = _patronPeriodRange();
+  const dans = e => {
+    if (range.from == null) return true;
+    const d = parseSaleDate(e.date); if (!d) return false;
+    const t = d.getTime();
+    return t >= range.from && t <= range.to;
+  };
+  const lignes = (Array.isArray(encaissements) ? encaissements : []).filter(e =>
+    e && (Number(e.montant) || 0) > 0 && dans(e) &&
+    String(e.caissierLabel || e.caissier || 'Caissier') === String(nomCaissier) &&
+    _encRemiseStatut(e) === 'EN_CAISSE');
+
+  if (!lignes.length) { showToast('Aucun fonds en attente pour ' + nomCaissier, 'info'); return; }
+  const total = lignes.reduce((a, x) => a + (Number(x.montant) || 0), 0);
+
+  const ref = window.prompt(
+    nomCaissier + ' — ' + lignes.length + ' encaissement(s), ' + fmt(total) + '.\n\n'
+    + 'Référence du bordereau de remise (ou laissez vide) :', '');
+  if (ref === null) return;   // renoncé
+
+  const recu = window.prompt(
+    'Montant réellement reçu par la comptabilité ?\n'
+    + 'Attendu : ' + fmt(total) + '. Un montant différent sera enregistré comme ÉCART.',
+    String(total));
+  if (recu === null) return;
+  const montantRecu = Math.max(0, Number(String(recu).replace(/[^0-9.]/g, '')) || 0);
+  const ecart  = Math.abs(montantRecu - total) > 1;
+  let note = '';
+  if (ecart) {
+    note = String(window.prompt(
+      'Écart de ' + fmt(montantRecu - total) + '.\n\nExpliquez l\'écart (obligatoire) :', '') || '').trim();
+    if (!note) { showToast('Remise annulée : un écart doit être motivé', 'error'); return; }
+    if (!confirm('Enregistrer un ÉCART de ' + fmt(montantRecu - total) + ' sur la remise de '
+                 + nomCaissier + ' ?\n\n' + note)) return;
+  }
+
+  const r = await apiCall({
+    action:  'remettreFonds',
+    ids:     lignes.map(_encRefServeur),
+    statut:  ecart ? 'ECART' : 'REMIS',
+    par:     currentUser?.label || currentUser?.username || '',
+    ref:     String(ref || '').trim() || (ecart ? ('Reçu ' + montantRecu + ' / attendu ' + total) : ''),
+    note:    note,
+    uid:     _opUid('rem')
+  });
+
+  if (!r || !r.ok) {
+    showToast((r && r.error) || 'Remise non enregistrée — réessayez', 'error');
+    return;
+  }
+  // Refléter localement ce que le serveur vient d'inscrire, puis se resynchroniser
+  // sur lui : c'est le Sheet qui fait foi sur l'état des fonds.
+  const st = r.statut || (ecart ? 'ECART' : 'REMIS');
+  lignes.forEach(e => { e.remiseStatut = st; e.remiseLe = r.le || ''; e.remisePar = r.par || ''; });
+  try { localStorage.setItem('pos-encaissements', JSON.stringify(encaissements)); } catch (_) {}
+  showToast(r.remis + ' encaissement(s) — ' + fmt(r.montant)
+            + (ecart ? ' — ÉCART enregistré' : ' remis à la comptabilité'), ecart ? 'error' : 'success');
+  try { await loadEncaissementsFromScript(); } catch (_) {}
+  try { renderPatronEncaissements(); } catch (_) {}
+}
+
 function renderPatronEncaissements() {
   const box = document.getElementById('patronEncaissements');
   if (!box) return;
@@ -27925,6 +28292,17 @@ function renderPatronEncaissements() {
     return `<span style="background:#dcfce7;color:#16a34a;${s}">Comptant</span>`;
   };
 
+  // C — « encaissé » et « arrivé à la comptabilité » sont deux faits distincts.
+  // Entre les deux, l'argent est dans la poche d'un caissier ou d'un coursier :
+  // c'est exactement ce que cette colonne rend visible.
+  const remBadge = e => {
+    const st = _encRemiseStatut(e);
+    const s = 'padding:2px 7px;border-radius:20px;font-size:10px;font-weight:800;white-space:nowrap';
+    if (st === 'REMIS') return `<span style="background:#dcfce7;color:#16a34a;${s}" title="Remis le ${esc(e.remiseLe||'')} par ${esc(e.remisePar||'')}">Remis</span>`;
+    if (st === 'ECART') return `<span style="background:#fee2e2;color:#dc2626;${s}" title="${esc(e.remiseRef||'')}">Écart</span>`;
+    return `<span style="background:#fef3c7;color:#b45309;${s}">En caisse</span>`;
+  };
+
   // Détail par CAISSIER (dépliable)
   const groups = Object.values(byCais).sort((a, b) => b.total - a.total);
   const rows = groups.map(g => {
@@ -27938,9 +28316,26 @@ function renderPatronEncaissements() {
         <td style="padding:5px 8px;font-size:12px">${esc(l.client || 'Client comptant')}<span style="color:var(--muted);font-size:10px"> · ${esc(fmtMethLabel(l.method))}${hh ? ' · ' + hh : ''}</span></td>
         <td style="padding:5px 8px;text-align:center">${natBadge(l)}</td>
         <td style="padding:5px 8px;text-align:right;font-weight:700;white-space:nowrap">${fmt(l.montant)}</td>
+        <td style="padding:5px 8px;text-align:center">${remBadge(l)}</td>
         <td style="padding:5px 8px;text-align:right;font-size:11px;white-space:nowrap">${obs}</td>
       </tr>`;
     }).join('');
+    // Ce qui reste à faire remonter pour ce caissier : la seule somme qui
+    // intéresse un contrôle de caisse.
+    const enCaisse = g.lignes.filter(x => _encRemiseStatut(x) === 'EN_CAISSE');
+    const duCaissier = enCaisse.reduce((a, x) => a + (Number(x.montant) || 0), 0);
+    const barreRemise = enCaisse.length
+      ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+                     padding:9px 14px;background:#fdf0e8;border-top:1px solid var(--border)">
+           <div style="font-size:11px;color:#b45309;font-weight:700">
+             ${enCaisse.length} encaissement${enCaisse.length > 1 ? 's' : ''} non remis · ${fmt(duCaissier)} à faire remonter
+           </div>
+           <button class="pcok-iconbtn" style="background:#1a4a3a;border-color:#1a4a3a;color:#fff"
+             onclick="encRemettre('${esc(g.nom).replace(/'/g, "\'")}')"
+             title="Marquer ces fonds comme remis à la comptabilité">Remise des fonds</button>
+         </div>`
+      : `<div style="padding:7px 14px;background:var(--surface2);border-top:1px solid var(--border);
+                     font-size:11px;color:#16a34a;font-weight:700">Tous les fonds de la période sont remis</div>`;
     const natSub = [g.acompte ? 'Acpt ' + fmt(g.acompte) : '', g.solde ? 'Solde ' + fmt(g.solde) : '', g.comptant ? 'Cpt ' + fmt(g.comptant) : ''].filter(Boolean).join(' · ');
     return `<details style="border:1px solid var(--border);border-radius:10px;margin-bottom:8px;overflow:hidden">
       <summary style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px;cursor:pointer;list-style:none">
@@ -27954,13 +28349,26 @@ function renderPatronEncaissements() {
       <table style="width:100%;border-collapse:collapse;border-top:1px solid var(--border);background:var(--surface2)">
         <tbody>${ligneRows}</tbody>
       </table>
+      ${barreRemise}
     </details>`;
   }).join('');
+
+  // KPI de tête : ce que la boutique détient vraiment, et ce qui court encore.
+  const enCaisseT = list.filter(x => (Number(x.montant) || 0) > 0 && _encRemiseStatut(x) === 'EN_CAISSE')
+                        .reduce((a, x) => a + (Number(x.montant) || 0), 0);
+  const ecartT    = list.filter(x => _encRemiseStatut(x) === 'ECART')
+                        .reduce((a, x) => a + (Number(x.montant) || 0), 0);
+  const remise = `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+      ${kpi('Remis à la comptabilité', T.total - enCaisseT - ecartT, '#16a34a', 'fonds détenus par la boutique')}
+      ${kpi('Encore en caisse', enCaisseT, enCaisseT > 0 ? '#b45309' : '#78716c', 'chez les caissiers / coursiers')}
+      ${ecartT > 0 ? kpi('Écarts constatés', ecartT, '#dc2626', 'à expliquer') : ''}
+    </div>`;
 
   box.innerHTML = `<div style="background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px 18px">
       ${head}
       ${nature}
       ${moyen}
+      ${remise}
       ${perDay}
       <div style="font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:4px 0 8px">Détail par caissier</div>
       ${rows}
@@ -28861,6 +29269,198 @@ function renderCaissierStats() {
 // ============================================================
 // MON TABLEAU DE BORD — CAISSIER / COMMERCIAL
 // ============================================================
+// ============================================================
+// RÉCONCILIATION DES ENCAISSEMENTS — poste → serveur
+// ============================================================
+// Pourquoi ce code existe, et pourquoi il est temporaire par nature.
+//
+// Jusqu'à présent, `_recordEncaissement` inscrivait le versement dans le
+// journal LOCAL, puis l'envoyait au Sheet « au mieux » : en cas d'échec,
+// un `console.warn` et rien d'autre. La vente, elle, avait une file de reprise.
+// Résultat observé sur les données réelles : 27 commandes portent une facture
+// émise au montant plein — donc le solde A ÉTÉ encaissé au comptoir — sans
+// aucune trace de ce solde au journal du serveur.
+//
+// Ces écritures ne sont pas perdues : elles dorment dans le `localStorage` du
+// poste qui les a créées. Le chargement ne va que du serveur vers le poste,
+// jamais l'inverse ; personne ne les a donc jamais fait remonter.
+//
+// Cette réconciliation fait ce trajet manquant. Elle ne FABRIQUE rien : elle
+// repousse les lignes d'origine, avec leur montant, leur date, leur mode de
+// paiement et leur caissier. Reconstruire ces écritures à la main aurait donné
+// de fausses dates et de faux modes de règlement — ici, on restitue le fait tel
+// qu'il a été constaté au comptoir.
+//
+// Sûreté : le serveur dédoublonne sur le couple ID + caissier ET sur l'uid.
+// Relancer la réconciliation dix fois n'écrit donc qu'une fois. L'uid est
+// déterministe (`recon|caissier|id`) pour que deux postes qui connaîtraient la
+// même ligne ne la poussent pas deux fois.
+
+function _reconUid(e) {
+  return 'recon|' + String((e && e.caissier) || '') + '|' + String((e && e.id) || '');
+}
+
+// Un encaissement local est-il « poussable » ? On exclut ce qui n'a pas de
+// montant, ce qui n'a pas d'identité, et ce qui appartient à un autre caissier
+// que celui connecté : un poste ne témoigne que de ce qu'il a lui-même encaissé.
+function _reconPoussable(e, moi) {
+  if (!e || !(Number(e.montant) > 0)) return false;
+  if (e.id == null || String(e.id) === '') return false;
+  const c = String(e.caissier || '');
+  if (!c) return false;
+  // L'admin voit tout le journal : il ne doit pas repousser les lignes des
+  // autres postes, dont il n'a qu'une copie partielle et peut-être périmée.
+  return c === String(moi);
+}
+
+// Compare le journal LOCAL au journal SERVEUR et renvoie ce qui manque en haut.
+// Lecture seule : n'écrit nulle part.
+async function reconDetecter() {
+  if (!APPS_SCRIPT_URL) return { ok:false, error:'Connexion au Sheet requise' };
+  const moi = currentUser?.username || '';
+  if (!moi) return { ok:false, error:'Aucun utilisateur connecté' };
+
+  // On demande expressément les encaissements DE CE CAISSIER : c'est le seul
+  // périmètre dont ce poste puisse témoigner, et la réponse reste légère.
+  const r = await apiCall({ action:'getEncaissements', caissier: moi, limit: 100000 });
+  if (!r || !r.ok || !Array.isArray(r.encaissements)) {
+    return { ok:false, error:'Journal serveur illisible — réessayez' };
+  }
+  // Index serveur sur les deux clés possibles (cf. _encKey / _encKeyCompo).
+  const surServeur = new Set();
+  r.encaissements.forEach(se => {
+    surServeur.add(_encKeyCompo(se));
+    if (se.uid) surServeur.add('u:' + String(se.uid));
+  });
+
+  const manquants = (Array.isArray(encaissements) ? encaissements : []).filter(e => {
+    if (!_reconPoussable(e, moi)) return false;
+    if (surServeur.has(_encKeyCompo(e))) return false;
+    if (e.uid && surServeur.has('u:' + String(e.uid))) return false;
+    return true;
+  });
+
+  const total = manquants.reduce((s, e) => s + (Number(e.montant) || 0), 0);
+  return { ok:true, caissier:moi, surServeur:r.encaissements.length,
+           enLocal:(encaissements || []).length, manquants, total };
+}
+
+// Pousse les écritures manquantes. `apercu:true` = simulation, rien n'est envoyé.
+async function reconcilierEncaissements(opts) {
+  const o = opts || {};
+  const d = await reconDetecter();
+  if (!d.ok) { showToast(d.error, 'error'); return d; }
+  if (!d.manquants.length) {
+    showToast('Journal déjà complet : rien à faire remonter', 'success');
+    return { ...d, pousses:0 };
+  }
+  if (o.apercu) return d;
+
+  const apercu = d.manquants.slice(0, 12)
+    .map(e => '  • ' + (e.refLabel || ('#' + e.refId)) + '  ' + fmt(e.montant)
+              + '  ' + (e.type || '') + '  ' + String(e.date || '').slice(0, 10)).join('\n');
+  if (!confirm(
+      'Faire remonter ' + d.manquants.length + ' encaissement(s) de ce poste vers le Sheet ?\n'
+      + 'Total : ' + fmt(d.total) + '\n\n' + apercu
+      + (d.manquants.length > 12 ? '\n  … et ' + (d.manquants.length - 12) + ' autre(s)' : '')
+      + '\n\nCes écritures existent déjà localement ; elles ne sont pas recréées,\n'
+      + 'seulement transmises. L\'opération peut être relancée sans risque.')) {
+    return { ...d, annule:true };
+  }
+
+  let pousses = 0, deja = 0, echecs = 0;
+  const restants = [];
+  for (const e of d.manquants) {
+    // L'uid déterministe rend l'opération rejouable : même ligne, même uid,
+    // donc une seule écriture quoi qu'il arrive.
+    const uid = e.uid || _reconUid(e);
+    try {
+      const r = await apiCall({ action:'addEncaissement', encaissement: { ...e, uid }, uid });
+      if (r && r.ok && r.dedup) { deja++; e.uid = uid; }
+      else if (r && r.ok)       { pousses++; e.uid = uid; }
+      else { echecs++; restants.push(e); }
+    } catch (err) { echecs++; restants.push(e); }
+  }
+  try { localStorage.setItem('pos-encaissements', JSON.stringify(encaissements)); } catch (_) {}
+  // Les échecs repartent par la file ordinaire : elle les rejouera au prochain
+  // cycle de synchronisation, avec le même uid.
+  restants.forEach(e => _encQueuePush({ ...e, uid: e.uid || _reconUid(e) }));
+
+  const msg = pousses + ' encaissement(s) remonté(s)'
+            + (deja ? ' · ' + deja + ' déjà présent(s)' : '')
+            + (echecs ? ' · ' + echecs + ' en attente de reprise' : '');
+  showToast(msg, echecs ? 'warning' : 'success');
+
+  // Les soldes des commandes concernées changent : on recharge pour que
+  // l'écran dise la même chose que le Sheet.
+  try { await loadEncaissementsFromScript(); } catch (_) {}
+  try { await loadCommandesFromScript?.(); } catch (_) {}
+  try { renderMonDashboard(); } catch (_) {}
+  try { renderCommandes(); } catch (_) {}
+  return { ...d, pousses, deja, echecs };
+}
+
+// ── Bandeau d'alerte sur « Mon tableau de bord » ───────────
+// Les trois postes concernés appartiennent à des caissiers, pas à l'admin :
+// l'alerte doit donc vivre là où eux passent tous les jours, et dire en clair
+// ce qui est en jeu — de l'argent encaissé qui n'est pas remonté.
+let _reconEtat = null;
+
+async function reconVerifier(silencieux) {
+  try {
+    const d = await reconDetecter();
+    _reconEtat = d && d.ok ? d : null;
+    reconRendreBandeau();
+    if (!silencieux && _reconEtat && _reconEtat.manquants.length) {
+      showToast(_reconEtat.manquants.length + ' encaissement(s) de ce poste ne sont pas sur le serveur', 'warning');
+    }
+    return _reconEtat;
+  } catch (e) { return null; }
+}
+
+function reconRendreBandeau() {
+  const hote = document.getElementById('dashCaissierContent');
+  if (!hote) return;
+  let box = document.getElementById('reconBandeau');
+  const n = _reconEtat && _reconEtat.manquants ? _reconEtat.manquants.length : 0;
+  if (!n) { if (box) box.remove(); return; }
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'reconBandeau';
+    hote.parentNode.insertBefore(box, hote);
+  }
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+                background:#fdf0e8;border:1px solid #e8834a;border-radius:14px;
+                padding:14px 16px;margin-bottom:16px">
+      <div style="min-width:0">
+        <div style="display:flex;align-items:center;gap:8px">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#e8834a"
+               stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>
+            <path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+          <span style="font-size:13px;font-weight:800;color:#b45309">
+            ${n} encaissement${n > 1 ? 's' : ''} de ce poste ${n > 1 ? 'ne sont' : "n'est"} pas sur le serveur
+          </span>
+        </div>
+        <div style="font-size:11px;color:#b45309;opacity:.85;margin-top:3px;line-height:1.5">
+          ${fmt(_reconEtat.total)} encaissé${n > 1 ? 's' : ''} ici, enregistré${n > 1 ? 's' : ''} nulle part ailleurs.
+          Ces écritures existent déjà sur ce poste : les faire remonter ne les recrée pas, cela les transmet.
+        </div>
+      </div>
+      <button onclick="reconcilierEncaissements()"
+        style="flex-shrink:0;display:inline-flex;align-items:center;gap:7px;padding:9px 16px;
+               background:#1a4a3a;color:#fff;border:none;border-radius:10px;
+               font-size:13px;font-weight:600;cursor:pointer">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+             stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 0 1-9 9c-2.5 0-4.8-1-6.4-2.7"/><path d="M3 12a9 9 0 0 1 9-9c2.5 0 4.8 1 6.4 2.7"/>
+          <path d="M21 3v6h-6"/><path d="M3 21v-6h6"/></svg>
+        Faire remonter
+      </button>
+    </div>`;
+}
+
 function renderMonDashboard() {
   if (!currentUser) return;
   const period   = document.getElementById('dashPeriod')?.value || 'month';
@@ -29030,6 +29630,10 @@ function renderMonDashboard() {
           }).join('')}
     </div>`;
 
+  // Le bandeau de réconciliation se redessine avec la page, et la vérification
+  // se relance en arrière-plan : l'alerte doit survivre à un changement d'onglet.
+  reconRendreBandeau();
+  reconVerifier(true);
   // Mes opérations du jour + réimpression (section séparée dans le HTML)
   renderMesVentesJour();
   // Historique arrêts de caisse (section séparée dans le HTML)
@@ -29901,7 +30505,7 @@ function printArretCaisse(arret) {
 
 async function syncArretToSheets(arret) {
   if (!APPS_SCRIPT_URL || !navigator.onLine) return;
-  try { await apiCall({ action: 'addArretCaisse', arret }); }
+  try { await apiCall({ action: 'addArretCaisse', arret, uid: arret.uid || (arret.uid = _opUid('arr')) }); }
   catch(e) { console.warn('Sync arrêt caisse GAS:', e); }
 }
 

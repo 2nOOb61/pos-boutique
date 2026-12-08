@@ -337,6 +337,8 @@ function doPost(e) {
     else if (action === 'getCommandes')      result = handleGetCommandes(data);
     else if (action === 'addEncaissement')   result = handleAddEncaissement(data);
     else if (action === 'getEncaissements')  result = handleGetEncaissements(data);
+    else if (action === 'remettreFonds')     result = handleRemettreFonds(data);
+    else if (action === 'recalcRestes')      result = handleRecalcRestes(data);
     else if (action === 'saveDepense')       result = handleSaveDepense(data);
     else if (action === 'getDepenses')       result = handleGetDepenses(data);
     else if (action === 'deleteDepense')     result = handleDeleteDepense(data);
@@ -434,6 +436,7 @@ function doGet(e) {
       else if (action === 'addCommande')       result = handleAddCommande(data);
       else if (action === 'updateCommande')    result = handleUpdateCommande(data);
       else if (action === 'addEncaissement')   result = handleAddEncaissement(data);
+      else if (action === 'remettreFonds')     result = handleRemettreFonds(data);
       else if (action === 'saveDepense')       result = handleSaveDepense(data);
       else if (action === 'deleteDepense')     result = handleDeleteDepense(data);
       else if (action === 'saveCourseLibre')   result = handleSaveCourseLibre(data);
@@ -515,6 +518,7 @@ function doGet(e) {
     if (action === 'migrateCommandeIds') return jsonResp(migrateCommandeIds());
     if (action === 'migrateDedupDossiers') return jsonResp(migrateDedupDossiers());
     if (action === 'recalcProgression')   return jsonResp(handleRecalcProgression());
+    if (action === 'recalcRestes')       return jsonResp(handleRecalcRestes(e.parameter));
     if (action === 'diagCommandeErrors') return jsonResp(diagCommandeErrors());
     if (action === 'fixCommandeErrors')  return jsonResp(fixCommandeErrors());
     if (action === 'getComments')     return jsonResp(handleGetComments(e.parameter));
@@ -635,6 +639,228 @@ function initSheets() {
   return { ok:true, message:'Feuilles initialisées ' };
 }
 
+// ============================================================
+// INTÉGRITÉ FINANCIÈRE — verrou, idempotence, colonnes à chaud
+// ============================================================
+// Pourquoi cette section existe : toutes les écritures d'argent passent par un
+// GET `?payload=` (cf. apiCall côté app.js). Un GET est rejouable — par le
+// navigateur, par le proxy de l'opérateur mobile, par la file hors ligne de
+// l'app — et Apps Script n'a aucune notion de transaction. Sans garde-fou, une
+// vente rejouée s'écrit deux fois ET décrémente le stock deux fois.
+//
+// Trois mécanismes, du plus rapide au plus durable :
+//   1. UID client (`data.uid`) — identifiant GLOBALEMENT unique de l'opération
+//      (poste + horodatage + aléa). Deux appels portant le même UID sont le
+//      MÊME geste, pas deux gestes identiques. C'est la seule façon de
+//      distinguer « le caissier a encaissé 2 × 50 000 » d'« un appel rejoué ».
+//   2. Cache d'idempotence (CacheService, 6 h) — répond instantanément au rejeu
+//      avec le MÊME résultat, sans toucher la feuille.
+//   3. Colonne UID dans la feuille — filet durable : le cache peut être vidé,
+//      la feuille non. C'est elle qui fait foi au-delà de 6 h.
+// Le tout sous LockService : le contrôle d'unicité et l'écriture doivent être
+// indivisibles, sinon deux appels simultanés passent tous les deux le contrôle.
+
+const IDEM_TTL_     = 21600;  // 6 h — plafond de CacheService
+const LOCK_WAIT_MS_ = 25000;  // attente du verrou avant abandon
+const CLOTURE_TOL_  = 1;      // tolérance d'arrondi sur un solde, en Ariary
+
+// Exécute `fn` sous verrou de script. Toute écriture d'argent doit passer ici :
+// un verrou pris 25 s couvre largement une écriture Sheets (~1-3 s) et rend
+// l'échec explicite plutôt que d'écrire par-dessus un autre poste.
+// RÉENTRANT : handleAddSale prend le verrou puis appelle updateStock_ et
+// creerDossiersFromVente_, qui le prenaient déjà pour leur propre compte. Un
+// compteur de profondeur évite qu'un appel imbriqué ne relâche le verrou du
+// geste englobant au milieu d'une écriture — le pire des deux mondes : on
+// croirait être protégé en ne l'étant plus.
+var _LOCK_DEPTH_ = 0;
+function _withLock_(fn) {
+  if (_LOCK_DEPTH_ > 0) { _LOCK_DEPTH_++; try { return fn(); } finally { _LOCK_DEPTH_--; } }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_WAIT_MS_)) {
+    return { ok:false, error:'Serveur occupé, réessayez dans un instant', busy:true };
+  }
+  _LOCK_DEPTH_ = 1;
+  try { return fn(); }
+  finally { _LOCK_DEPTH_ = 0; try { lock.releaseLock(); } catch(e) {} }
+}
+
+// Variante pour les helpers INTERNES (updateStock_, creerDossiersFromVente_…) :
+// ils renvoient une valeur métier, pas une réponse d'API — un verrou indisponible
+// doit donc lever, pas se confondre avec un résultat.
+function _lockedCall_(fn, ms) {
+  if (_LOCK_DEPTH_ > 0) { _LOCK_DEPTH_++; try { return fn(); } finally { _LOCK_DEPTH_--; } }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(ms || LOCK_WAIT_MS_)) throw new Error('Serveur occupé, réessayez dans un instant');
+  _LOCK_DEPTH_ = 1;
+  try { return fn(); }
+  finally { _LOCK_DEPTH_ = 0; try { lock.releaseLock(); } catch(e) {} }
+}
+
+function _idemKey_(scope, uid) {
+  return 'idem_' + String(scope) + '_' + String(uid).replace(/[^a-zA-Z0-9_-]/g, '').substring(0, 180);
+}
+
+// Idempotence + verrou en un seul geste. `scope` = famille d'opération
+// ('sale', 'commande', 'encaissement'…), `uid` = identité de CE geste.
+// Sans uid (client ancien, pas encore mis à jour), on garde au moins le verrou :
+// on perd l'idempotence de cache, jamais la sérialisation — et les handlers
+// gardent par ailleurs leur contrôle d'unicité en feuille.
+function _opIdem_(scope, uid, fn) {
+  const u = String(uid || '').trim();
+  if (!u) return _withLock_(fn);
+
+  const cache = CacheService.getScriptCache();
+  const key   = _idemKey_(scope, u);
+  const hit   = cache.get(key);
+  if (hit) return _idemReplay_(hit);
+
+  return _withLock_(function() {
+    // Deuxième lecture SOUS verrou : deux appels simultanés arrivent ici l'un
+    // après l'autre, et le second doit voir ce que le premier vient d'écrire.
+    const again = cache.get(key);
+    if (again) return _idemReplay_(again);
+    const res = fn();
+    if (res && res.ok) { try { cache.put(key, JSON.stringify(res), IDEM_TTL_); } catch(e) {} }
+    return res;
+  });
+}
+
+function _idemReplay_(raw) {
+  try { const r = JSON.parse(raw); r.dedup = true; return r; }
+  catch(e) { return { ok:true, dedup:true }; }
+}
+
+// Garantit que la feuille a au moins les colonnes voulues ET que leurs en-têtes
+// y figurent, SANS insérer de colonne au milieu : les colonnes existantes ne
+// bougent jamais, donc aucun lecteur positionnel n'est décalé. C'est le motif
+// déjà employé pour Total_Virement et Titulaire_Paiement, factorisé.
+function _ensureTailCols_(sh, firstCol, labels) {
+  const need = (firstCol + labels.length - 1) - sh.getMaxColumns();
+  if (need > 0) sh.insertColumnsAfter(sh.getMaxColumns(), need);
+  const cur = sh.getRange(1, firstCol, 1, labels.length).getValues()[0];
+  let manque = false;
+  for (let i = 0; i < labels.length; i++) if (String(cur[i] || '') !== labels[i]) manque = true;
+  if (manque) {
+    sh.getRange(1, firstCol, 1, labels.length).setValues([labels])
+      .setBackground('#1a4a3a').setFontColor('#ffffff').setFontWeight('bold');
+  }
+  return firstCol;
+}
+
+// Cherche une ligne par valeur de colonne. Renvoie le n° de ligne (1-based) ou 0.
+// Lecture d'UNE colonne : beaucoup moins de données transférées qu'un getDataRange().
+function _findRow_(sh, col, val) {
+  const last = sh.getLastRow();
+  if (last < 2 || col > sh.getMaxColumns()) return 0;
+  const v = String(val);
+  if (!v) return 0;
+  const colVals = sh.getRange(2, col, last - 1, 1).getValues();
+  for (let i = 0; i < colVals.length; i++) if (String(colVals[i][0]) === v) return i + 2;
+  return 0;
+}
+
+// Même chose sur deux colonnes (clé composite ID + caissier, telle qu'elle
+// existe déjà dans Encaissements et ArretsCaisse : les ID y sont des compteurs
+// LOCAUX à chaque poste, donc répétés d'un caissier à l'autre — seul le couple
+// identifie une écriture, et c'est pour ça qu'on ne supprime rien sur l'ID seul).
+function _findRow2_(sh, col1, val1, col2, val2) {
+  const last = sh.getLastRow();
+  if (last < 2) return 0;
+  const n    = Math.max(col1, col2);
+  const rows = sh.getRange(2, 1, last - 1, Math.min(n, sh.getMaxColumns())).getValues();
+  const a = String(val1), b = String(val2);
+  for (let i = 0; i < rows.length; i++) {
+    if (String(rows[i][col1 - 1]) === a && String(rows[i][col2 - 1]) === b) return i + 2;
+  }
+  return 0;
+}
+
+// ── B. LE RESTE À PAYER EST CALCULÉ, JAMAIS REÇU ───────────
+// Le solde d'une commande DÉCOULE du total et des encaissements vérifiés. Ce
+// n'est pas une donnée que l'interface déclare : c'est un résultat. Tant que
+// `Restant` était une cellule librement écrite par le client, deux postes
+// pouvaient y inscrire deux vérités, et un acompte encaissé hors ligne ne s'y
+// reflétait jamais.
+//
+// Règle : reste = total − (encaissements − remboursements/avoirs), borné à 0.
+// Un encaissement de type 'remboursement' ou 'avoir' COMPTE EN NÉGATIF : rendre
+// de l'argent au client rouvre sa dette d'autant.
+const ENC_TYPES_NEGATIFS_ = ['remboursement', 'avoir', 'annulation'];
+
+function _encSigne_(montant, type) {
+  const m = Number(montant) || 0;
+  return ENC_TYPES_NEGATIFS_.indexOf(String(type || '').toLowerCase()) >= 0 ? -m : m;
+}
+
+// Encaissements par référence, pour une source donnée ('commande' /
+// 'reservation'), en UN seul passage de la feuille. On retient le montant NET
+// et le NOMBRE de mouvements : c'est le nombre qui dit si le journal a quelque
+// chose à dire sur cette commande. Un net de zéro n'est pas « pas de
+// mouvement » — un acompte suivi de son remboursement fait zéro, et cette
+// commande est bel et bien due en entier.
+function _encaisseParRef_(ss, source) {
+  const m  = {};
+  const sh = ss.getSheetByName(SHEET_ENCAISSEMENTS);
+  if (!sh) return m;
+  const last = sh.getLastRow();
+  if (last < 2) return m;
+  // cols 6=Source, 7=Ref, 10=Montant, 14=Type  → bloc 6..14
+  const rows = sh.getRange(2, 6, last - 1, 9).getValues();
+  const src  = String(source);
+  for (let i = 0; i < rows.length; i++) {
+    if (String(rows[i][0]) !== src) continue;
+    const ref = String(rows[i][1]);
+    if (!ref) continue;
+    const e = m[ref] || (m[ref] = { net:0, n:0 });
+    e.net += _encSigne_(rows[i][4], rows[i][8]);
+    e.n++;
+  }
+  return m;
+}
+
+// Encaissé net d'UNE commande. `index` = résultat de _encaisseParRef_ quand on
+// traite plusieurs commandes (évite de rebalayer la feuille pour chacune).
+function _encaisseCommande_(ss, id, index) {
+  const e = (index || _encaisseParRef_(ss, 'commande'))[String(id)];
+  return e ? Number(e.net) || 0 : 0;
+}
+
+// Le journal a-t-il quelque chose à dire sur cette commande ? C'est la bonne
+// question quand on se demande si l'on peut encore faire confiance au champ
+// `Accompte` saisi à la main — et non « le net est-il nul ».
+function _aEncaissements_(ss, id, index) {
+  const e = (index || _encaisseParRef_(ss, 'commande'))[String(id)];
+  return !!(e && e.n > 0);
+}
+
+// Le solde qui fait foi. `accompteLegacy` sert de repli pour les commandes
+// créées AVANT le journal d'encaissements : sans AUCUN mouvement journalisé,
+// l'acompte inscrit sur la commande est la seule trace du versement, et
+// l'ignorer réclamerait au client de l'argent qu'il a déjà donné. Dès qu'un
+// mouvement existe, le journal fait foi seul — y compris s'il totalise zéro.
+function _resteCommande_(ss, id, total, accompteLegacy, index) {
+  const e  = (index || _encaisseParRef_(ss, 'commande'))[String(id)];
+  const vu = (e && e.n > 0) ? (Number(e.net) || 0) : (Number(accompteLegacy) || 0);
+  return { encaisse: vu, reste: Math.max(0, (Number(total) || 0) - vu),
+           journalise: !!(e && e.n > 0) };
+}
+
+// Réécrit Accompte (col 14) et Restant (col 15) d'une commande d'après le
+// journal. Appelé après toute écriture qui change l'un des deux termes du
+// calcul : création, modification du total, nouvel encaissement.
+function _majResteCommande_(ss, id, ligne, index) {
+  const sh = ss.getSheetByName(SHEET_COMMANDES);
+  if (!sh) return null;
+  const row = ligne || _findRow_(sh, 1, id);
+  if (!row) return null;
+  const total     = Number(sh.getRange(row, 13).getValue()) || 0;
+  const accompteL = Number(sh.getRange(row, 14).getValue()) || 0;
+  const r = _resteCommande_(ss, id, total, accompteL, index);
+  sh.getRange(row, 14).setValue(r.encaisse);
+  sh.getRange(row, 15).setValue(r.reste);
+  return r;
+}
+
 function ensureSheet(ss, name, headers) {
   let sh = ss.getSheetByName(name);
   if (!sh) {
@@ -745,7 +971,16 @@ function handleDeleteProduct(data) {
 // ============================================================
 // VENTES — avec création automatique de dossier production
 // ============================================================
+// ── A. UNE VENTE NE S'ÉCRIT QU'UNE FOIS ────────────────────
+// Le danger n'est pas l'esthétique d'une ligne en double : c'est que le rejeu
+// décrémente le stock une seconde fois et gonfle la caisse du jour. On passe
+// donc par _opIdem_ (verrou + idempotence sur l'UID du geste) ET par un
+// contrôle d'unicité en feuille sur l'UID, puis à défaut sur l'ID de vente.
 function handleAddSale(data) {
+  return _opIdem_('sale', data && data.uid, function() { return _addSale_(data); });
+}
+
+function _addSale_(data) {
   const sale = data.sale;
   if (!sale || !Array.isArray(sale.items) || sale.items.length === 0) {
     return { ok:false, error:'Vente invalide : panier vide' };
@@ -791,6 +1026,20 @@ function handleAddSale(data) {
       .setBackground('#1a4a3a').setFontColor('#ffffff').setFontWeight('bold');
   }
 
+  // Colonne 19 = UID du geste (ajoutée en queue : aucune colonne existante ne
+  // bouge). Un rejeu dont le cache d'idempotence a expiré est reconnu ici.
+  _ensureTailCols_(sh, 19, ['UID']);
+  const uid = String((data && data.uid) || '');
+  if (uid && _findRow_(sh, 19, uid)) {
+    return { ok:true, saleId:sale.id, dedup:true };
+  }
+  // Filet supplémentaire : même ID de vente ET même caissier = même vente.
+  // Les ID de vente sont des compteurs locaux à chaque poste, le couple seul
+  // identifie donc une vente (même raison que pour les encaissements).
+  if (sale.id != null && _findRow2_(sh, 1, sale.id, 12, sale.caissier || '')) {
+    return { ok:true, saleId:sale.id, dedup:true };
+  }
+
   // Écriture batch : une seule requête Sheets pour tous les articles (x5-10 plus rapide)
   const batchRows = sale.items.map(item => [
     sale.id, dateS, timeS, item.name, item.qty, item.price,
@@ -798,11 +1047,12 @@ function handleAddSale(data) {
     modePaiement, sale.provider||'', sale.ref||'', sale.caissier||'',
     titulaire, pieceDateS,
     sale.clientName||'', sale.clientContact||'',
-    Number(sale.remise)||0, Number(sale.accompte)||0
+    Number(sale.remise)||0, Number(sale.accompte)||0,
+    uid
   ]);
   if (batchRows.length > 0) {
     const lastRow = sh.getLastRow();
-    sh.getRange(lastRow + 1, 1, batchRows.length, 18).setValues(batchRows);
+    sh.getRange(lastRow + 1, 1, batchRows.length, 19).setValues(batchRows);
   }
 
   // Stock + log (gardés séquentiels pour le LockService)
@@ -845,9 +1095,9 @@ function handleDeleteSale(data) {
 function creerDossiersFromVente_(ss, sale) {
   const sh = ss.getSheetByName(SHEET_DOSSIERS);
   if (!sh) return;
-  const lock = LockService.getScriptLock();
-  try {
-    lock.waitLock(6000); // verrou pour éviter les IDs dupliqués en cas de ventes simultanées
+  // Verrou réentrant : évite les IDs dupliqués en cas de ventes simultanées sans
+  // relâcher celui que handleAddSale tient déjà.
+  return _lockedCall_(function() {
     const now    = new Date();
     const rows   = sh.getDataRange().getValues();
     const lastId = rows.length > 1
@@ -868,9 +1118,7 @@ function creerDossiersFromVente_(ss, sale) {
       const lastRow = sh.getLastRow();
       sh.getRange(lastRow + 1, 1, batchRows.length, 12).setValues(batchRows);
     }
-  } finally {
-    try { lock.releaseLock(); } catch(e) {}
-  }
+  }, 6000);
 }
 
 // ── Dossier de production manuel (sans vente) ──────────────
@@ -1005,23 +1253,49 @@ function handleGetSales(data) {
 // ============================================================
 // ENCAISSEMENTS — journal centralisé (fiche d'encaissement / arrêt de caisse)
 // ============================================================
+// ── C. PAYER N'EST PAS REMETTRE LES FONDS ──────────────────
+// Le journal disait QUI a encaissé et COMMENT, jamais si l'argent était
+// effectivement arrivé à la comptabilité. Deux faits distincts se confondaient
+// donc dans une seule ligne : « le client a payé » et « la boutique a l'argent ».
+// Entre les deux, l'espèce est dans la poche d'un caissier ou d'un coursier,
+// et c'est précisément là qu'elle se perd.
+//
+// Quatre colonnes séparent désormais les deux :
+//   Remise_Statut  EN_CAISSE (par défaut) | REMIS | ECART
+//   Remise_Le / Remise_Par / Remise_Ref  — quand, par qui, contre quelle pièce
+// Un encaissement naît toujours EN_CAISSE : la remise est un geste à part,
+// porté par l'action `remettreFonds`, et jamais un effet de bord de la vente.
+const ENC_COL_UID_      = 16;
+const ENC_COL_REMISE_   = 17;  // Remise_Statut
+const ENC_REMISE_COLS_  = ['UID','Remise_Statut','Remise_Le','Remise_Par','Remise_Ref'];
+const ENC_REMISE_ETATS_ = ['EN_CAISSE','REMIS','ECART'];
+
+function _ensureEncCols_(sh) { return _ensureTailCols_(sh, ENC_COL_UID_, ENC_REMISE_COLS_); }
+
 function handleAddEncaissement(data) {
+  // L'UID du geste à défaut la clé composite historique (ID + caissier) : les ID
+  // d'encaissement sont des compteurs LOCAUX à chaque poste, donc répétés d'un
+  // caissier à l'autre — l'ID seul ne désigne pas une écriture.
+  const e   = (data && data.encaissement) || {};
+  const uid = (data && data.uid) || e.uid ||
+              ('enc|' + String(e.caissier || '') + '|' + String(e.id || ''));
+  return _opIdem_('encaissement', uid, function() { return _addEncaissement_(data, uid); });
+}
+
+function _addEncaissement_(data, uid) {
   const e = data.encaissement;
   if (!e || !(Number(e.montant) > 0)) return { ok:false, error:'Encaissement invalide' };
   const ss = getSS();
   const sh = ss.getSheetByName(SHEET_ENCAISSEMENTS) ||
     ensureSheet(ss, SHEET_ENCAISSEMENTS, ['ID','Date','Heure','Caissier','Caissier_Label','Source','Ref','Ref_Label','Client','Montant','Mode','Fournisseur','Reference','Type','Reste_Apres']);
+  _ensureEncCols_(sh);
 
-  // Déduplication : même caissier + même ID = déjà enregistré (rejeu réseau)
-  const last = sh.getLastRow();
-  if (last > 1) {
-    const key = sh.getRange(2, 1, last - 1, 4).getValues(); // cols ID(1) … Caissier(4)
-    for (let i = 0; i < key.length; i++) {
-      if (String(key[i][0]) === String(e.id) && String(key[i][3]) === String(e.caissier || '')) {
-        return { ok:true, dedup:true };
-      }
-    }
-  }
+  // Déduplication durable : l'UID du geste d'abord (il traverse le vidage du
+  // cache), puis la clé composite ID + caissier pour les clients pas encore
+  // à jour. Le tout SOUS VERROU (cf. _opIdem_) : sans lui, deux appels
+  // simultanés passaient tous les deux ce contrôle et écrivaient deux lignes.
+  if (_findRow_(sh, ENC_COL_UID_, uid))                        return { ok:true, id:e.id, dedup:true };
+  if (_findRow2_(sh, 1, e.id, 4, e.caissier || ''))            return { ok:true, id:e.id, dedup:true };
 
   const d     = new Date(e.date);
   const tz    = Session.getScriptTimeZone();
@@ -1029,13 +1303,102 @@ function handleAddEncaissement(data) {
   const timeS = isNaN(d.getTime()) ? '' : Utilities.formatDate(d, tz, 'HH:mm:ss');
   const modeS = _payLabel_(e.method);
 
+  // B : `Reste_Apres` n'est plus ce que l'interface annonce — c'est le solde
+  // recalculé après ce versement, pour que la ligne du journal et la commande
+  // ne puissent pas raconter deux histoires.
+  const srcKey  = String(e.source || '');
+  const refKey  = String(e.refId || '');
+  let resteApres = Number(e.resteApres) || 0;
+
   sh.appendRow([
-    e.id, dateS, timeS, e.caissier || '', e.caissierLabel || '', e.source || '',
-    String(e.refId || ''), e.refLabel || '', e.client || '', Number(e.montant) || 0,
-    modeS, e.provider || '', e.ref || '', e.type || '', Number(e.resteApres) || 0
+    e.id, dateS, timeS, e.caissier || '', e.caissierLabel || '', srcKey,
+    refKey, e.refLabel || '', e.client || '', Number(e.montant) || 0,
+    modeS, e.provider || '', e.ref || '', e.type || '', resteApres,
+    uid,
+    'EN_CAISSE', '', '', ''   // C : encaissé ≠ remis. La remise est un geste à part.
   ]);
+
+  // Le solde de la commande concernée suit immédiatement : c'est le même fait
+  // vu des deux côtés, il ne doit pas exister de fenêtre où ils divergent.
+  if (srcKey === 'commande' && refKey) {
+    const solde = _majResteCommande_(ss, refKey, 0, null);
+    if (solde) {
+      resteApres = solde.reste;
+      sh.getRange(sh.getLastRow(), 15).setValue(resteApres);
+    }
+  }
+
   _logAction_('ENCAISSEMENT', e.caissier || 'caissier', 'ID:' + e.id + ' ' + (Number(e.montant)||0) + ' ' + (e.type || ''));
-  return { ok:true, id:e.id };
+  return { ok:true, id:e.id, resteApres: resteApres };
+}
+
+// Remise des fonds à la comptabilité : le geste qui fait passer l'argent de
+// « encaissé par un caissier » à « détenu par la boutique ». Il porte sur une
+// LISTE d'encaissements (une remise = l'enveloppe d'une fin de poste), et
+// chaque ligne garde qui a remis, quand, et contre quelle pièce.
+// Un écart constaté se dit avec son propre statut : ECART est une information
+// comptable, pas un échec à masquer.
+function handleRemettreFonds(data) {
+  return _opIdem_('remise', data && data.uid, function() { return _remettreFonds_(data); });
+}
+
+function _remettreFonds_(data) {
+  const ids    = Array.isArray(data && data.ids) ? data.ids : [];
+  const statut = String((data && data.statut) || 'REMIS').toUpperCase();
+  const par    = String((data && data.par) || '').trim();
+  if (!ids.length) return { ok:false, error:'Aucun encaissement à remettre' };
+  if (ENC_REMISE_ETATS_.indexOf(statut) < 0) return { ok:false, error:'Statut de remise inconnu : ' + statut };
+  if (!par) return { ok:false, error:'Remise refusée : responsable non transmis' };
+  if (statut === 'ECART' && !String(data.note || '').trim()) {
+    return { ok:false, error:'Un écart doit être motivé' };
+  }
+
+  const ss = getSS();
+  const sh = ss.getSheetByName(SHEET_ENCAISSEMENTS);
+  if (!sh) return { ok:false, error:'Feuille Encaissements introuvable' };
+  _ensureEncCols_(sh);
+
+  const last = sh.getLastRow();
+  if (last < 2) return { ok:false, error:'Journal des encaissements vide' };
+
+  const quand = new Date();
+  const tz    = Session.getScriptTimeZone();
+  const quandS = Utilities.formatDate(quand, tz, 'dd/MM/yyyy HH:mm');
+  const ref    = String((data && data.ref) || '').trim() ||
+                 (String(data.note || '').trim() ? String(data.note).trim() : '');
+
+  // Les ID d'encaissement sont des compteurs locaux : on identifie chaque ligne
+  // par son UID si on l'a, sinon par le couple ID + caissier.
+  const rows = sh.getRange(2, 1, last - 1, Math.max(ENC_COL_UID_, sh.getLastColumn())).getValues();
+  // Deux façons de désigner une ligne, et on accepte les deux : l'UID du geste,
+  // ou le couple ID + caissier. Le client n'a pas forcément l'UID (ligne écrite
+  // avant qu'ils existent) et le serveur ne l'a pas forcément non plus. Exiger
+  // un accord sur la MÊME clé ferait rater des lignes pourtant identifiées.
+  const parUid = {}, parCompo = {};
+  ids.forEach(function(x) {
+    if (x && typeof x === 'object') {
+      if (x.uid) parUid[String(x.uid)] = true;
+      if (x.id != null) parCompo[String(x.id) + '|' + String(x.caissier || '')] = true;
+    } else if (x != null && String(x)) {
+      parUid[String(x)] = true;                 // forme courte : UID seul
+      parCompo[String(x) + '|'] = true;
+    }
+  });
+
+  let n = 0, montant = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const r   = rows[i];
+    const uid = String(r[ENC_COL_UID_ - 1] || '');
+    const compo = String(r[0]) + '|' + String(r[3] || '');
+    if (!(uid && parUid[uid]) && !parCompo[compo]) continue;
+    sh.getRange(i + 2, ENC_COL_REMISE_, 1, 4).setValues([[statut, quandS, par, ref]]);
+    n++; montant += Number(r[9]) || 0;
+  }
+  if (!n) return { ok:false, error:'Aucun encaissement correspondant trouvé' };
+
+  _logAction_(statut === 'ECART' ? 'FONDS_ECART' : 'FONDS_REMIS', par,
+    n + ' encaissement(s) — ' + montant + ' Ar' + (ref ? ' — réf. ' + ref : ''));
+  return { ok:true, remis:n, montant:montant, statut:statut, le:quandS, par:par };
 }
 
 function handleGetEncaissements(data) {
@@ -1045,12 +1408,21 @@ function handleGetEncaissements(data) {
   if (last <= 1) return { ok:true, encaissements:[] };
   const PAGE  = Number(data && data.limit) || 2000;
   const start = Math.max(2, last - PAGE + 1);
-  const rows  = sh.getRange(start, 1, last - start + 1, 15).getValues();
+  // 20 colonnes depuis l'ajout de l'UID et du suivi de remise — les feuilles
+  // plus anciennes en ont 15, on ne lit donc que ce qui existe.
+  const nCols = Math.max(15, Math.min(20, sh.getLastColumn()));
+  const rows  = sh.getRange(start, 1, last - start + 1, nCols).getValues();
   let list = rows.map(r => ({
     id: r[0], date: r[1], time: r[2], caissier: r[3], caissierLabel: r[4],
     source: r[5], refId: r[6], refLabel: r[7], client: r[8],
     montant: Number(r[9]) || 0, method: _payKeyFromLabel_(r[10]), provider: r[11], ref: r[12],
-    type: r[13], resteApres: Number(r[14]) || 0
+    type: r[13], resteApres: Number(r[14]) || 0,
+    uid: r[15] || '',
+    // C : l'argent est-il arrivé à la comptabilité ? Une ligne écrite avant ces
+    // colonnes n'a pas de statut — on ne la déclare donc pas remise, on la
+    // laisse EN_CAISSE : le doute profite au contrôle, pas au confort.
+    remiseStatut: String(r[16] || 'EN_CAISSE'),
+    remiseLe: r[17] || '', remisePar: r[18] || '', remiseRef: r[19] || ''
   })).filter(x => String(x.id) !== '');
   if (data && data.caissier) list = list.filter(x => String(x.caissier) === String(data.caissier));
   return { ok:true, encaissements:list };
@@ -1234,20 +1606,41 @@ function handleDeleteCourseLibre(data) {
 // UPSERT par Cle (Kind:ID) : une course n'a qu'une ligne, réécrite à chaque
 // changement d'état. Statut vide = le départ est annulé → la ligne disparaît,
 // la course redevient une livraison en attente comme les autres.
+// ── D. UNE COURSE PHYSIQUE A UN COURSIER NOMMÉ ─────────────
+// `Coursier` était un champ libre et facultatif : une course pouvait partir en
+// ville sans que personne n'en réponde, et la fiche « Sans coursier » du
+// tableau des trajets le montrait déjà. Pire : rien n'enregistrait l'argent
+// confié. Un coursier part avec une commande dont il reste 400 000 Ar à
+// percevoir ; la seule trace de ce qu'il rapporte est sa parole.
+//
+// Désormais, pour une livraison physique (mode livraison, statut EN_LIVRAISON) :
+//   • le coursier est OBLIGATOIRE — pas de départ anonyme ;
+//   • le solde à récupérer est inscrit au départ, calculé par le SERVEUR
+//     (même règle que B : il découle du total et des encaissements) ;
+//   • à l'arrivée (LIVREE), le montant réellement récupéré est déclaré, et la
+//     remise de ces fonds est suivie comme celle de la caisse (cf. C).
+// Les retraits en boutique (`kind` sans livraison physique) ne sont pas
+// concernés : il n'y a ni coursier ni transport.
+const LIV_COL_SOLDE_   = 13;  // Solde_A_Recuperer … Fonds_Remis_Par
+const LIV_SUIVI_COLS_  = ['Solde_A_Recuperer','Montant_Recupere','Fonds_Remis','Fonds_Remis_Le','Fonds_Remis_Par'];
+
 function handleSaveLivraisonEtat(data) {
+  return _opIdem_('livetat', data && data.uid, function() { return _saveLivraisonEtat_(data); });
+}
+
+function _saveLivraisonEtat_(data) {
   const e = data.etat;
   if (!e || !e.kind || !e.id) return { ok:false, error:'État de livraison invalide' };
   const ss  = getSS();
   const sh  = ss.getSheetByName(SHEET_LIVRAISONS) || ensureSheet(ss, SHEET_LIVRAISONS, LIVRAISON_HEADERS_);
-  const cle = String(e.kind) + ':' + String(e.id);
-  const now = new Date();
-
-  const row = [
-    cle, String(e.kind), String(e.id), String(e.ref || ''), String(e.client || ''),
-    String(e.statut || ''), String(e.coursier || ''), String(e.depart || ''),
-    String(e.retour || ''), String(e.note || ''), String(e.par || ''),
-    String(e.timestamp || now.toISOString())
-  ];
+  _ensureTailCols_(sh, LIV_COL_SOLDE_, LIV_SUIVI_COLS_);
+  const cle    = String(e.kind) + ':' + String(e.id);
+  const now    = new Date();
+  const statut = String(e.statut || '');
+  // Une course « physique » = celle qui sort du magasin. L'interface le dit
+  // (`mode`), et à défaut on le déduit : seul un départ en livraison crée
+  // l'état EN_LIVRAISON, un retrait comptoir passe directement à LIVREE.
+  const physique = String(e.mode || '') === 'livraison' || statut === 'EN_LIVRAISON';
 
   const last = sh.getLastRow();
   let ligne = 0;
@@ -1257,18 +1650,107 @@ function handleSaveLivraisonEtat(data) {
       if (String(cles[i][0]) === cle) { ligne = i + 2; break; }
     }
   }
-  if (!e.statut) {                         // départ annulé : on retire la ligne
+  const prec = ligne
+    ? sh.getRange(ligne, 1, 1, Math.max(LIV_COL_SOLDE_ + 4, sh.getLastColumn())).getValues()[0]
+    : [];
+
+  if (!statut) {                           // départ annulé : on retire la ligne
     if (ligne) sh.deleteRow(ligne);
     _journalLivraison_(ss, e, 'DEPART_ANNULE');
     _logAction_('LIVRAISON_ANNUL_DEPART', e.par || 'utilisateur', cle);
     return { ok:true, cle:cle, supprime:true };
   }
+
+  // D.1 — le coursier est nommé, ou la course ne part pas.
+  const coursier = String(e.coursier || (prec[6] || '')).trim();
+  if (statut === 'EN_LIVRAISON' && !coursier) {
+    return { ok:false, error:'Départ refusé : le coursier responsable de la course doit être nommé',
+             champManquant:'coursier' };
+  }
+
+  // D.2 — le solde à récupérer est calculé par le serveur, au départ.
+  let solde = Number(prec[LIV_COL_SOLDE_ - 1]) || 0;
+  if (statut === 'EN_LIVRAISON' && String(e.kind) === 'commande') {
+    const shc = ss.getSheetByName(SHEET_COMMANDES);
+    const rc  = shc ? _findRow_(shc, 1, String(e.id)) : 0;
+    if (rc) {
+      solde = _resteCommande_(ss, String(e.id),
+        shc.getRange(rc, 13).getValue(), shc.getRange(rc, 14).getValue(), null).reste;
+    }
+  }
+
+  // D.3 — à l'arrivée, ce que le coursier rapporte est déclaré.
+  let recupere = Number(prec[LIV_COL_SOLDE_] ) || 0;
+  if (statut === 'LIVREE' && physique) {
+    if (solde > CLOTURE_TOL_ && e.montantRecupere == null) {
+      return { ok:false, error:'Livraison refusée : déclarez le montant récupéré par le coursier (solde annoncé ' +
+                               solde + ' Ar, 0 si rien n\'a été perçu)',
+               champManquant:'montantRecupere', soldeARecuperer:solde };
+    }
+    if (e.montantRecupere != null) {
+      recupere = Math.max(0, Number(e.montantRecupere) || 0);
+      if (recupere > solde + CLOTURE_TOL_) {
+        return { ok:false, error:'Montant récupéré (' + recupere + ' Ar) supérieur au solde dû (' + solde + ' Ar)' };
+      }
+    }
+  }
+
+  // Remise des fonds rapportés — même séparation que pour la caisse (cf. C) :
+  // le coursier a encaissé n'est pas le coursier a rendu l'argent.
+  let fondsRemis = String(prec[LIV_COL_SOLDE_ + 1] || '');
+  let remisLe    = String(prec[LIV_COL_SOLDE_ + 2] || '');
+  let remisPar   = String(prec[LIV_COL_SOLDE_ + 3] || '');
+  if (e.fondsRemis) {
+    fondsRemis = 'OUI';
+    remisLe    = Utilities.formatDate(now, Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm');
+    remisPar   = String(e.fondsRemisPar || e.par || '').trim();
+    if (!remisPar) return { ok:false, error:'Remise des fonds : responsable non transmis' };
+  } else if (recupere > 0 && !fondsRemis) {
+    fondsRemis = 'EN_ATTENTE';   // l'argent est chez le coursier : c'est un fait à suivre
+  }
+
+  const row = [
+    cle, String(e.kind), String(e.id), String(e.ref || ''), String(e.client || ''),
+    statut, coursier, String(e.depart || ''),
+    String(e.retour || ''), String(e.note || ''), String(e.par || ''),
+    String(e.timestamp || now.toISOString()),
+    solde, recupere, fondsRemis, remisLe, remisPar
+  ];
   if (ligne) sh.getRange(ligne, 1, 1, row.length).setValues([row]);
   else       sh.appendRow(row);
-  _journalLivraison_(ss, e, String(e.statut));
-  _logAction_('LIVRAISON_' + String(e.statut), e.par || 'utilisateur',
-    cle + ' ' + String(e.client || '') + (e.coursier ? ' — ' + e.coursier : ''));
-  return { ok:true, cle:cle };
+
+  // D + B + C — L'ARGENT RAPPORTÉ EST UN ENCAISSEMENT
+  // Déclarer « le coursier a récupéré 400 000 Ar » et s'arrêter là laissait le
+  // pire des états : le client a payé, la boutique réclame encore, et la somme
+  // n'apparaît dans aucun journal de caisse. Le versement entre donc dans le
+  // journal des encaissements — ce qui solde la commande (cf. B) — mais
+  // EN_CAISSE, pas remis (cf. C) : l'argent est chez le coursier, et la
+  // remise à la comptabilité reste un geste à faire.
+  // uid déterministe (clé de la course) : un rejeu ne crée pas un 2e versement.
+  const precRecup = Number(prec[LIV_COL_SOLDE_]) || 0;
+  if (String(e.kind) === 'commande' && recupere > 0 && precRecup === 0) {
+    _addEncaissement_({ encaissement: {
+      id:       'LIV-' + cle,
+      date:     (e.timestamp || now.toISOString()),
+      caissier: coursier || String(e.par || ''),
+      caissierLabel: coursier ? ('Coursier ' + coursier) : String(e.par || ''),
+      source:   'commande',
+      refId:    String(e.id),
+      refLabel: String(e.ref || ''),
+      client:   String(e.client || ''),
+      montant:  recupere,
+      method:   'cash',          // un coursier rapporte des espèces
+      type:     (recupere + CLOTURE_TOL_ >= solde) ? 'solde' : 'paiement',
+      resteApres: Math.max(0, solde - recupere)
+    } }, 'livenc|' + cle);
+  }
+
+  _journalLivraison_(ss, e, statut);
+  _logAction_('LIVRAISON_' + statut, e.par || 'utilisateur',
+    cle + ' ' + String(e.client || '') + (coursier ? ' — ' + coursier : '') +
+    (solde > 0 ? ' — à récupérer ' + solde + ' Ar' : '') +
+    (statut === 'LIVREE' && recupere > 0 ? ' — récupéré ' + recupere + ' Ar' : ''));
+  return { ok:true, cle:cle, soldeARecuperer:solde, montantRecupere:recupere, fondsRemis:fondsRemis };
 }
 
 // Ajout au journal. Le rejeu d'une file hors ligne renvoie le MÊME mouvement
@@ -1322,12 +1804,20 @@ function handleGetLivraisonsEtats(data) {
   if (!sh) return { ok:true, etats:[] };
   const last = sh.getLastRow();
   if (last <= 1) return { ok:true, etats:[] };
-  const width = Math.min(LIVRAISON_HEADERS_.length, sh.getLastColumn());
-  const etats = sh.getRange(2, 1, last - 1, width).getValues().map(r => ({
+  // 17 colonnes depuis le suivi des fonds confiés au coursier (cf. D) ; les
+  // feuilles plus anciennes en ont 12, on ne lit que ce qui existe.
+  const width = Math.max(LIVRAISON_HEADERS_.length,
+                         Math.min(LIV_COL_SOLDE_ + 4, sh.getLastColumn()));
+  const etats = sh.getRange(2, 1, last - 1, Math.min(width, sh.getLastColumn())).getValues().map(r => ({
     cle: String(r[0]), kind: String(r[1]), id: String(r[2]), ref: String(r[3]),
     client: String(r[4]), statut: String(r[5]), coursier: String(r[6]),
     depart: _cellTxt_(r[7], "yyyy-MM-dd'T'HH:mm:ss"), retour: _cellTxt_(r[8], "yyyy-MM-dd'T'HH:mm:ss"),
-    note: String(r[9]), par: String(r[10]), timestamp: _cellTxt_(r[11], "yyyy-MM-dd'T'HH:mm:ss")
+    note: String(r[9]), par: String(r[10]), timestamp: _cellTxt_(r[11], "yyyy-MM-dd'T'HH:mm:ss"),
+    soldeARecuperer: Number(r[LIV_COL_SOLDE_ - 1]) || 0,
+    montantRecupere: Number(r[LIV_COL_SOLDE_])     || 0,
+    fondsRemis: String(r[LIV_COL_SOLDE_ + 1] || ''),
+    fondsRemisLe: _cellTxt_(r[LIV_COL_SOLDE_ + 2], 'dd/MM/yyyy HH:mm'),
+    fondsRemisPar: String(r[LIV_COL_SOLDE_ + 3] || '')
   })).filter(x => x.cle && x.statut);
   return { ok:true, etats:etats };
 }
@@ -1579,6 +2069,16 @@ function handleGetFinition(data) {
 // ── Arrêts de caisse (clôtures) : persistance Sheet ────────
 // billetage (objet {denom:qty}) et lignes (fiche détaillée) sont stockés en JSON
 function handleAddArretCaisse(data) {
+  // Un arrêt de caisse rejoué, c'est un poste compté deux fois : même verrou et
+  // même idempotence que le reste des écritures d'argent. La clé composite
+  // ID + caissier reste le repli (les ID d'arrêt sont des compteurs locaux).
+  const a   = (data && data.arret) || {};
+  const uid = (data && data.uid) || a.uid ||
+              ('arr|' + String(a.caissier || '') + '|' + String(a.id || ''));
+  return _opIdem_('arret', uid, function() { return _addArretCaisse_(data); });
+}
+
+function _addArretCaisse_(data) {
   const a = data.arret;
   if (!a || a.id == null) return { ok:false, error:'Arrêt de caisse invalide' };
   const ss = getSS();
@@ -1593,16 +2093,10 @@ function handleAddArretCaisse(data) {
       .setBackground('#1a4a3a').setFontColor('#ffffff').setFontWeight('bold');
   }
 
-  // Déduplication : même caissier + même ID = déjà enregistré (rejeu réseau)
-  const last = sh.getLastRow();
-  if (last > 1) {
-    const key = sh.getRange(2, 1, last - 1, 4).getValues(); // ID(1) … Caissier(4)
-    for (let i = 0; i < key.length; i++) {
-      if (String(key[i][0]) === String(a.id) && String(key[i][3]) === String(a.caissier || '')) {
-        return { ok:true, dedup:true };
-      }
-    }
-  }
+  // Déduplication : même caissier + même ID = déjà enregistré (rejeu réseau).
+  // Désormais SOUS VERROU (cf. _opIdem_) — sans lui, deux appels simultanés
+  // passaient tous les deux ce contrôle avant que l'un n'ait écrit.
+  if (_findRow2_(sh, 1, a.id, 4, a.caissier || '')) return { ok:true, id:a.id, dedup:true };
 
   const d     = new Date(a.date);
   const tz    = Session.getScriptTimeZone();
@@ -1798,9 +2292,10 @@ function handleStockMove(data) {
 }
 
 function updateStock_(ss, name, delta) {
-  const lock = LockService.getScriptLock();
-  try {
-    lock.waitLock(8000);
+  // _lockedCall_ et non un verrou local : appelé DEPUIS handleAddSale, qui tient
+  // déjà le verrou du geste. Un releaseLock() local l'aurait relâché en plein
+  // milieu de l'écriture de la vente.
+  return _lockedCall_(function() {
     const sh   = ss.getSheetByName(SHEET_PRODUCTS);
     const rows = sh.getDataRange().getValues();
     for (let i = 1; i < rows.length; i++) {
@@ -1816,9 +2311,8 @@ function updateStock_(ss, name, delta) {
         return newStock;
       }
     }
-  } finally {
-    try { lock.releaseLock(); } catch(e) {}
-  }
+    return null;
+  }, 8000);
 }
 
 function logStock_(ss, name, type, delta, reason, caissier) {
@@ -2381,10 +2875,21 @@ function _validerMontantsPositifs_(obj) {
   return null;
 }
 
+// ── A + B. Création de commande : une seule ligne, un solde calculé ────────
+// Avant : aucun contrôle d'unicité du tout — un rejeu réseau créait une
+// deuxième commande, avec un deuxième dossier de production et un deuxième
+// acompte à réclamer. Et `Restant` était recopié tel quel depuis l'interface.
 function handleAddCommande(data) {
-  const sh = getSS().getSheetByName(SHEET_COMMANDES);
+  return _opIdem_('commande', (data && data.uid) || (data && data.commande && data.commande.id),
+                  function() { return _addCommande_(data); });
+}
+
+function _addCommande_(data) {
+  const ss = getSS();
+  const sh = ss.getSheetByName(SHEET_COMMANDES);
   if (!sh) return { ok:false, error:'Feuille Commandes introuvable' };
   const c = data.commande;
+  if (!c) return { ok:false, error:'Commande invalide' };
   const errMontant = _validerMontantsPositifs_(c || {});
   if (errMontant) return { ok:false, error: errMontant };
   const now = new Date();
@@ -2400,6 +2905,21 @@ function handleAddCommande(data) {
   // Garantir assez de colonnes (30 : … 28=Finalisé_Par_User, 29=Finalisé_Par_Label, 30=PersoItems)
   const _need = 30 - sh.getMaxColumns();
   if (_need > 0) sh.insertColumnsAfter(sh.getMaxColumns(), _need);
+  // col 31 = UID du geste, col 32..34 = traçabilité de la clôture (cf. E)
+  _ensureTailCols_(sh, 31, ['UID','Cloture_Motif','Cloture_Reste','Cloture_Par']);
+
+  // Unicité : l'ID de commande est déjà unique par construction (CMD + horodatage)
+  // — s'il existe, c'est le MÊME geste rejoué, pas une nouvelle commande.
+  const uid = String((data && data.uid) || '');
+  if (_findRow_(sh, 1, id) || (uid && _findRow_(sh, 31, uid))) {
+    return { ok:true, id:id, dedup:true };
+  }
+
+  // B : le solde est CALCULÉ, pas reçu. À la création, les seuls versements
+  // connus sont l'acompte annoncé et, s'il a déjà été journalisé (encaissement
+  // envoyé avant la commande par la file hors ligne), ce que dit le journal.
+  const _r = _resteCommande_(ss, id, c.total, c.accompte, null);
+
   sh.appendRow([
     id, dateStr, c.caissier||'',
     c.clientName||'', c.clientContact||'',
@@ -2407,7 +2927,7 @@ function handleAddCommande(data) {
     c.deliveryMode||'retrait', c.adresseLivraison||'',
     Number(c.fraisLivraison)||0, c.dateLivraison||'',
     Number(c.subtotal)||0, Number(c.remise)||0,
-    Number(c.total)||0, Number(c.accompte)||0, Number(c.restant)||0,
+    Number(c.total)||0, _r.encaisse, _r.reste,
     c.depositMethod||'', c.depositProvider||'', c.depositRef||'',
     c.notes||'',
     'En attente', '', '',
@@ -2418,15 +2938,16 @@ function handleAddCommande(data) {
     JSON.stringify(Array.isArray(c.poles) ? c.poles : []),   // col 27 = Poles (pôles atelier)
     c.finaliseParUser||'',    // col 28 = qui a finalisé (username)
     c.finaliseParLabel||'',   // col 29 = qui a finalisé (libellé)
-    persoStr                  // col 30 = PersoItems (JSON, personnalisation par article)
+    persoStr,                 // col 30 = PersoItems (JSON, personnalisation par article)
+    uid                       // col 31 = UID du geste (contrôle d'unicité)
   ]);
   // Forcer nom + contact en TEXTE (un contact "+261 34…" serait sinon évalué en formule → #ERROR!)
-  const _r = sh.getLastRow();
-  _setTextCell_(sh, _r, 4, c.clientName||'');
-  _setTextCell_(sh, _r, 5, c.clientContact||'');
+  const _row = sh.getLastRow();
+  _setTextCell_(sh, _row, 4, c.clientName||'');
+  _setTextCell_(sh, _row, 5, c.clientContact||'');
   _logAction_('COMMANDE_CREATE', c.caissier || 'caissier',
     'CMD #' + id + ' — ' + (c.clientName || 'client') + ' — ' + (Number(c.total)||0) + ' Ar');
-  return { ok:true, id };
+  return { ok:true, id, accompte:_r.encaisse, restant:_r.reste };
 }
 
 // Écrit une valeur en cellule TEXTE (format @) → un libellé commençant par "+", "=",
@@ -2437,20 +2958,118 @@ function _setTextCell_(sh, row, col, val) {
   cell.setValue(val == null ? '' : String(val));
 }
 
+// ── E. LA CLÔTURE EST CONTRÔLÉE PAR LE SERVEUR ─────────────
+// Avant : le serveur écrivait le statut que l'interface lui transmettait, sans
+// jamais vérifier qu'il était légitime. N'importe quel appel — rejeu de file
+// hors ligne, écran resté ouvert sur des données périmées, requête forgée —
+// pouvait donc clore une commande, ou en rouvrir une close.
+//
+// Ce qui est contrôlé ICI, et non plus côté interface :
+//   1. La commande existe et n'est pas annulée.
+//   2. Clore exige une identité (qui finalise) — une clôture anonyme n'est
+//      pas auditable, donc n'a pas lieu.
+//   3. Le reste dû est RECALCULÉ par le serveur. S'il n'est pas nul, la
+//      clôture reste possible — « payé à la livraison » et les créances
+//      assumées sont le quotidien de la boutique — mais seulement si l'appel
+//      le déclare explicitement (`resteAssume`) et laisse un motif. Le solde
+//      réel est inscrit à côté : une créance clôturée reste lisible comme telle.
+//   4. Rouvrir une commande close (repasser en attente) est réservé à un appel
+//      qui l'assume, avec motif, et laisse une trace au journal.
+// Un appel refusé renvoie une erreur explicite : l'interface ne peut plus
+// croire qu'elle a clos ce que le serveur a écarté.
+function _clotureGuard_(ss, sh, row, data, rawStatus) {
+  // 'pending' est normalisé en 'En attente' — la valeur qu'écrit la création.
+  // Laisser passer le mot anglais inscrivait deux libellés pour un seul état.
+  const cible = rawStatus === 'completed' ? 'Terminée'
+              : rawStatus === 'cancelled' ? 'Annulée'
+              : (rawStatus === 'pending' || rawStatus === 'En attente') ? 'En attente'
+              : String(rawStatus || '');
+  if (!cible) return { ok:true, statut:'' };
+  if (['Terminée','Annulée','En attente'].indexOf(cible) < 0) {
+    return { ok:false, error:'Statut de commande inconnu : ' + cible };
+  }
+
+  const id      = String(sh.getRange(row, 1).getValue());
+  const courant = String(sh.getRange(row, 20).getValue() || '');
+
+  // Annuler reste toujours permis : c'est la marche arrière, pas un engagement.
+  if (cible === 'Annulée') return { ok:true, statut:cible };
+
+  // Rétablir une commande annulée la remet en attente : ce n'est pas une
+  // clôture, rien à contrôler. Seule la CLÔTURE d'une commande annulée est
+  // absurde — on ne solde pas une vente qui n'a plus lieu.
+  if (courant === 'Annulée') {
+    if (cible === 'Terminée') return { ok:false, error:'Commande annulée : elle ne peut pas être clôturée' };
+    return { ok:true, statut:cible };
+  }
+
+  // Rejeu d'une clôture déjà faite : idempotent, pas une erreur.
+  if (cible === 'Terminée' && courant === 'Terminée') return { ok:true, statut:'', dejaClos:true };
+
+  // Réouverture d'une commande close.
+  if (cible !== 'Terminée' && courant === 'Terminée') {
+    if (!data.reouvertureAssumee || !String(data.motif || '').trim()) {
+      return { ok:false, error:'Commande déjà clôturée : la réouverture exige un motif explicite' };
+    }
+    _logAction_('COMMANDE_REOUVERTURE', data.finaliseParUser || data.by || 'inconnu',
+      'CMD #' + id + ' — motif : ' + String(data.motif).trim());
+    return { ok:true, statut:cible };
+  }
+
+  // Clôture.
+  const qui = String(data.finaliseParUser || data.finaliseParLabel || data.by || '').trim();
+  if (!qui) return { ok:false, error:'Clôture refusée : opérateur responsable non transmis' };
+
+  const total = Number(data.total !== undefined ? data.total : sh.getRange(row, 13).getValue()) || 0;
+  if (!(total > 0)) return { ok:false, error:'Clôture refusée : total de la commande nul' };
+
+  const r = _resteCommande_(ss, id, total, sh.getRange(row, 14).getValue(), null);
+  if (r.reste > CLOTURE_TOL_ && !data.resteAssume) {
+    return { ok:false, resteDu:r.reste, encaisse:r.encaisse,
+      error:'Clôture refusée : reste à percevoir ' + r.reste +
+            ' Ar (encaissé ' + r.encaisse + ' Ar sur ' + total + ' Ar). ' +
+            'Encaissez le solde, ou assumez la créance avec un motif.' };
+  }
+  if (r.reste > CLOTURE_TOL_ && !String(data.motif || '').trim()) {
+    return { ok:false, resteDu:r.reste,
+      error:'Créance assumée : un motif est obligatoire (reste ' + r.reste + ' Ar)' };
+  }
+  return { ok:true, statut:cible, reste:r.reste, motif:String(data.motif || '').trim(), par:qui };
+}
+
 function handleUpdateCommande(data) {
-  const sh = getSS().getSheetByName(SHEET_COMMANDES);
+  return _opIdem_('cmdupd', data && data.uid, function() { return _updateCommande_(data); });
+}
+
+function _updateCommande_(data) {
+  const ss = getSS();
+  const sh = ss.getSheetByName(SHEET_COMMANDES);
   if (!sh) return { ok:false, error:'Feuille Commandes introuvable' };
   const errMontant = _validerMontantsPositifs_(data || {});
   if (errMontant) return { ok:false, error: errMontant };
+  _ensureTailCols_(sh, 31, ['UID','Cloture_Motif','Cloture_Reste','Cloture_Par']);
   const rows = sh.getDataRange().getValues();
   const rawStatus = data.statut || data.status;
-  const sheetStatut = rawStatus === 'completed' ? 'Terminée'
-                    : rawStatus === 'cancelled'  ? 'Annulée'
-                    : (rawStatus || '');
-  let updated = false;
   for (let i = 1; i < rows.length; i++) {
     if (String(rows[i][0]) !== String(data.id)) continue;
-    if (sheetStatut)          sh.getRange(i+1, 20).setValue(sheetStatut);
+
+    // E : le serveur arbitre le statut, il ne le recopie pas.
+    const g = _clotureGuard_(ss, sh, i+1, data, rawStatus);
+    if (!g.ok) return g;
+    const sheetStatut = g.statut;
+
+    if (sheetStatut) {
+      sh.getRange(i+1, 20).setValue(sheetStatut);
+      if (sheetStatut === 'Terminée') {
+        sh.getRange(i+1, 32).setValue(g.motif || '');
+        sh.getRange(i+1, 33).setValue(Number(g.reste) || 0);
+        sh.getRange(i+1, 34).setValue(g.par || '');
+        _logAction_((Number(g.reste) || 0) > CLOTURE_TOL_ ? 'COMMANDE_CLOTURE_CREANCE' : 'COMMANDE_CLOTURE',
+          g.par || 'inconnu',
+          'CMD #' + String(data.id) + ' — reste ' + (Number(g.reste) || 0) + ' Ar' +
+          (g.motif ? ' — ' + g.motif : ''));
+      }
+    }
     if (data.dateFinalisation) sh.getRange(i+1, 21).setValue(data.dateFinalisation);
     if (data.saleId)           sh.getRange(i+1, 22).setValue(String(data.saleId));
     if (data.adresseLivraison !== undefined) sh.getRange(i+1, 8).setValue(data.adresseLivraison); // col H = Adresse_Livraison
@@ -2461,7 +3080,9 @@ function handleUpdateCommande(data) {
     if (data.fraisLivraison !== undefined)   sh.getRange(i+1, 9).setValue(Number(data.fraisLivraison)||0);  // col I = Frais_Livraison
     if (data.subtotal !== undefined)         sh.getRange(i+1, 11).setValue(Number(data.subtotal)||0);       // col K = Sous_Total
     if (data.total !== undefined)            sh.getRange(i+1, 13).setValue(Number(data.total)||0);          // col M = Total
-    if (data.restant !== undefined)          sh.getRange(i+1, 15).setValue(Number(data.restant)||0);        // col O = Restant
+    // col O = Restant : PLUS JAMAIS écrit depuis le client (cf. B). `data.restant`
+    // est ignoré ; le solde est recalculé en fin de mise à jour d'après le total
+    // et le journal des encaissements.
     if (data.items !== undefined) {                                                          // col F = Articles ("nom×qty@prix|…")
       const _its  = Array.isArray(data.items) ? data.items : [];
       const _arts = _its
@@ -2475,7 +3096,12 @@ function handleUpdateCommande(data) {
     if (data.clientName !== undefined)       _setTextCell_(sh, i+1, 4, data.clientName);    // col D = Client_Nom (texte)
     if (data.clientContact !== undefined)    _setTextCell_(sh, i+1, 5, data.clientContact); // col E = Client_Contact (texte : évite #ERROR! sur "+261…")
     if (data.remise !== undefined)           sh.getRange(i+1, 12).setValue(Number(data.remise)||0);   // col L = Remise
-    if (data.accompte !== undefined)         sh.getRange(i+1, 14).setValue(Number(data.accompte)||0); // col N = Accompte
+    // col N = Accompte : recalculé avec le reste (c'est le MÊME calcul, deux faces
+    // d'un seul résultat). On n'accepte `data.accompte` que pour une commande
+    // dont aucun encaissement n'est journalisé (reprise de données anciennes).
+    if (data.accompte !== undefined && !_aEncaissements_(ss, String(data.id), null)) {
+      sh.getRange(i+1, 14).setValue(Number(data.accompte)||0);
+    }
     if (data.depositMethod !== undefined)    sh.getRange(i+1, 16).setValue(data.depositMethod);  // col P = Mode_Paiement (acompte)
     if (data.depositProvider !== undefined)  _setTextCell_(sh, i+1, 17, data.depositProvider);   // col Q = Opérateur Mobile Money — texte
     if (data.depositRef !== undefined)       _setTextCell_(sh, i+1, 18, data.depositRef);        // col R = Réf paiement (Mobile Money) — texte
@@ -2505,9 +3131,94 @@ function handleUpdateCommande(data) {
       if (need > 0) sh.insertColumnsAfter(sh.getMaxColumns(), need);
       sh.getRange(i+1, 29).setValue(String(data.finaliseParLabel || ''));
     }
-    updated = true;
+    // B : le solde découle du total et des encaissements vérifiés — toujours,
+    // et quel que soit le champ que la mise à jour vient de toucher.
+    var solde = _majResteCommande_(ss, String(data.id), i+1, null);
+    // Une seule ligne par commande : on sort à la première trouvée, comme
+    // handleGetCommandes qui ne retient lui aussi que la première occurrence.
+    return { ok:true, accompte: solde ? solde.encaisse : null,
+             restant: solde ? solde.reste : null, statut: sheetStatut || undefined };
   }
-  return updated ? { ok:true } : { ok:false, error:'Commande introuvable' };
+  return { ok:false, error:'Commande introuvable' };
+}
+
+// ── B (reprise) — REMETTRE TOUS LES SOLDES D'APLOMB ────────
+// Les commandes déjà en feuille portent un `Restant` écrit par l'interface, à
+// une date où il était juste. Depuis, des encaissements sont arrivés, des
+// totaux ont bougé, et la file hors ligne a rejoué des écritures. Cette route
+// recalcule TOUT d'après le journal, en un passage, et dit ce qu'elle a changé
+// — sans rien supprimer : les écarts constatés sont une information, et les
+// encaissements légitimes dont les ID se répètent d'un caissier à l'autre
+// restent intacts (seul le couple ID + caissier identifie une écriture).
+// Route : ?action=recalcRestes  (ajouter &dry=1 pour ne rien écrire et juste voir)
+// Les deux sens de correction ne se valent PAS, et la simulation sur les
+// données réelles l'a montré sans ambiguïté :
+//
+//   • BAISSER une créance s'appuie sur une PREUVE : le journal porte des
+//     versements que la colonne Restant ignorait. On cesse de réclamer de
+//     l'argent dont on a la trace. Aucun risque.
+//   • AUGMENTER une créance s'appuie sur une ABSENCE : le journal ne montre pas
+//     le solde. Or c'est exactement la signature de la panne qu'on corrige —
+//     une écriture d'encaissement perdue en route. Sur les 31 cas constatés,
+//     29 portaient une facture émise : le client avait payé, et seul l'appel
+//     serveur s'était perdu. Les rouvrir aurait relancé des clients à jour.
+//
+// Par défaut on ne corrige donc QUE dans le sens sûr. `sens=tous` force les
+// deux, et doit rester un geste délibéré, après examen des cas signalés.
+function handleRecalcRestes(data) {
+  const ss = getSS();
+  const sh = ss.getSheetByName(SHEET_COMMANDES);
+  if (!sh) return { ok:false, error:'Feuille Commandes introuvable' };
+  const dry  = String((data && data.dry) || '') === '1';
+  const sens = String((data && data.sens) || 'baisse').toLowerCase();
+  if (['baisse','tous'].indexOf(sens) < 0) {
+    return { ok:false, error:"sens attendu : 'baisse' (sûr, défaut) ou 'tous'" };
+  }
+  const last = sh.getLastRow();
+  if (last < 2) return { ok:true, examinees:0, corrigees:0, ecarts:[] };
+
+  const index = _encaisseParRef_(ss, 'commande');   // un seul passage du journal
+  const bloc  = sh.getRange(2, 1, last - 1, 15).getValues();
+  const corriges = [], signales = [];
+  const sorties = [];
+
+  for (let i = 0; i < bloc.length; i++) {
+    const id = String(bloc[i][0] || '');
+    if (!id) { sorties.push([bloc[i][13], bloc[i][14]]); continue; }
+    const total    = Number(bloc[i][12]) || 0;
+    const accAvant = Number(bloc[i][13]) || 0;
+    const resAvant = Number(bloc[i][14]) || 0;
+    const r = _resteCommande_(ss, id, total, accAvant, index);
+    const ecart = Math.abs(r.reste - resAvant) > CLOTURE_TOL_ ||
+                  Math.abs(r.encaisse - accAvant) > CLOTURE_TOL_;
+    if (!ecart) { sorties.push([accAvant, resAvant]); continue; }
+
+    const fiche = { id:id, total:total, accompteAvant:accAvant, accompteApres:r.encaisse,
+                    resteAvant:resAvant, resteApres:r.reste, delta:r.reste - resAvant,
+                    statut:String(bloc[i][19] || ''), facture:String(bloc[i][21] || '') };
+    // Le sens sûr : la créance diminue (ou l'acompte constaté augmente).
+    if (r.reste <= resAvant + CLOTURE_TOL_ || sens === 'tous') {
+      corriges.push(fiche);
+      sorties.push([r.encaisse, r.reste]);
+    } else {
+      // On NE TOUCHE PAS : on signale, pour examen à la main.
+      signales.push(fiche);
+      sorties.push([accAvant, resAvant]);
+    }
+  }
+  if (!dry && sorties.length) sh.getRange(2, 14, sorties.length, 2).setValues(sorties);
+
+  const sommeC = corriges.reduce(function(s, e) { return s + Math.abs(e.delta); }, 0);
+  const sommeS = signales.reduce(function(s, e) { return s + Math.abs(e.delta); }, 0);
+  _logAction_(dry ? 'RECALC_RESTES_SIMULATION' : 'RECALC_RESTES', (data && data.by) || 'admin',
+    bloc.length + ' commandes — ' + corriges.length + ' corrigée(s) (' + sommeC + ' Ar) — '
+    + signales.length + ' signalée(s) non modifiée(s) (' + sommeS + ' Ar) — sens ' + sens);
+  return { ok:true, dry:dry, sens:sens, examinees:bloc.length,
+           corrigees:corriges.length, montantCorrige:sommeC,
+           signalees:signales.length, montantSignale:sommeS,
+           // Les commandes dont le recalcul AUGMENTERAIT la dette : à vérifier
+           // une par une avant d'y toucher, jamais en masse.
+           aVerifier:signales.slice(0, 200), ecarts:corriges.slice(0, 200) };
 }
 
 // ============================================================
