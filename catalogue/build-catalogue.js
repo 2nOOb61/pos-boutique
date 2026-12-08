@@ -59,7 +59,13 @@ async function source(action, params) {
   if (UTILISE_CACHE && fs.existsSync(fichier)) {
     return JSON.parse(fs.readFileSync(fichier, 'utf8'));
   }
-  const url = API + '?action=' + action + (params ? '&' + params : '');
+  // Jeton de session : le serveur ne repond plus a un appel anonyme. Il se
+  // recupere en se connectant une fois depuis l'app, puis se passe par
+  // l'environnement : POS_TOKEN=... node build-catalogue.js
+  const tk = process.env.POS_TOKEN || '';
+  if (!tk) console.log('  (POS_TOKEN absent : sera refuse des que le serveur passe en mode strict)');
+  const url = API + '?action=' + action + (params ? '&' + params : '')
+            + (tk ? '&tk=' + encodeURIComponent(tk) : '');
   process.stdout.write('  ' + action + ' ... ');
   const data = await httpJson(url);
   if (!data || data.ok === false) throw new Error(action + ' : ' + (data && data.error));

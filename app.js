@@ -726,6 +726,9 @@ async function doLogin() {
 }
 document.getElementById('loginPass').addEventListener('keydown', e => { if(e.key==='Enter') doLogin(); });
 function doLogout() {
+  // Eteindre la session cote serveur : le jeton de ce poste ne vaut plus rien.
+  try { if (APPS_SCRIPT_URL && _authToken()) apiCall({ action:'logout' }); } catch (_) {}
+  _authClear();
   _stopNotifPolling();
   closeNotifPanel();
   currentUser = null;
@@ -5308,6 +5311,33 @@ async function testAirtableConnection() {
 // ── Requête générique ─────────────────────────────────────
 // Lectures : GET ?action=xxx  (réponse JSON lisible)
 // Écritures : GET ?payload=JSON  (Apps Script lit e.parameter.payload)
+// ── Jeton de session ───────────────────────────────
+// Le serveur ne sert plus personne d'anonyme : la connexion delivre un jeton,
+// joint ensuite à chaque appel. Il vit 60 jours et son echeance est repoussee à
+// l'usage, pour qu'un poste qui travaille des heures hors ligne retrouve sa
+// session au retour du reseau et vide ses files d'attente sans rien perdre.
+function _authGet() {
+  try { const a = JSON.parse(localStorage.getItem('pos-auth') || 'null'); return (a && a.token) ? a : null; }
+  catch (_) { return null; }
+}
+function _authToken() { const a = _authGet(); return a ? a.token : ''; }
+function _authSet(username, token, expiresAt) {
+  if (!token) return;
+  try { localStorage.setItem('pos-auth', JSON.stringify({ username:username || '', token:token, expiresAt:expiresAt || '' })); } catch (_) {}
+}
+function _authClear() { try { localStorage.removeItem('pos-auth'); } catch (_) {} }
+// Le serveur a refuse faute de session valide. On le dit UNE fois par minute et
+// on ne touche à aucune file d'attente : les ecritures en attente repartiront
+// telles quelles apres reconnexion.
+let _authLostAt = 0;
+function _authSniff(json) {
+  if (!json || !json.authRequired) return;
+  _authClear();
+  if (Date.now() - _authLostAt < 60000) return;
+  _authLostAt = Date.now();
+  try { showToast('Session expiree — reconnectez-vous pour reprendre la synchronisation', 'warning'); } catch (_) {}
+}
+
 async function apiCall(payload) {
   if (!APPS_SCRIPT_URL) return null;
 
@@ -5326,6 +5356,8 @@ async function apiCall(payload) {
       if (payload.caissier)  url += '&caissier='  + encodeURIComponent(payload.caissier);
       if (payload.from != null) url += '&from=' + encodeURIComponent(payload.from);
       if (payload.to   != null) url += '&to='   + encodeURIComponent(payload.to);
+      const _tk = _authToken();
+      if (_tk) url += '&tk=' + encodeURIComponent(_tk);
       // Cache-buster : GAS edge-cache les GET ~15 s → renverrait des données périmées
       // juste après une écriture (ex. date modifiée). URL unique = réponse fraîche
       // (et nouvelle URL /macros/echo à chaque tentative → pas de rejeu 404).
@@ -5341,7 +5373,7 @@ async function apiCall(payload) {
         const res  = await fetch(buildUrl());
         const text = await res.text();
         if (res.ok) {
-          try { return JSON.parse(text); }
+          try { const j = JSON.parse(text); _authSniff(j); return j; }
           catch(e) {
             if (attempt === 0) { await new Promise(r => setTimeout(r, 700)); continue; }
             console.warn('GET réponse non-JSON (' + payload.action + '):', text.substring(0, 160));
@@ -5369,10 +5401,10 @@ async function apiCall(payload) {
       const res = await fetch(APPS_SCRIPT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify({ ...payload, tk: _authToken() })
       });
       const text = await res.text();
-      try { return JSON.parse(text); }
+      try { const j = JSON.parse(text); _authSniff(j); return j; }
       catch(e) { return { ok: false, error: 'Réponse non-JSON' }; }
     } catch(e) {
       console.warn('apiCall POST error:', e.message);
@@ -5392,7 +5424,9 @@ async function apiCall(payload) {
   // ou dédoublonnées côté serveur) : les rejouer ne crée aucun doublon.
   const strictWrites = ['addBat', 'saveNotif'];
   const strict = strictWrites.includes(payload.action);
-  const encoded = encodeURIComponent(JSON.stringify(payload));
+  // Le jeton voyage avec chaque ecriture.
+  const sent = _authToken() ? { ...payload, tk: _authToken() } : payload;
+  const encoded = encodeURIComponent(JSON.stringify(sent));
   // Payload trop long pour une URL (retours détaillés, beaucoup de fichiers d'épreuve) :
   // au-delà de ~8 Ko l'URL est tronquée et l'écriture est perdue → passer en POST.
   if (strict && encoded.length > 7000) {
@@ -5400,10 +5434,10 @@ async function apiCall(payload) {
       const res  = await fetch(APPS_SCRIPT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(sent)
       });
       const text = await res.text();
-      try { const j = JSON.parse(text); return (res.ok && j && j.ok) ? j : (j || null); }
+      try { const j = JSON.parse(text); _authSniff(j); return (res.ok && j && j.ok) ? j : (j || null); }
       catch(e) { return null; }
     } catch(e) {
       console.warn('apiCall POST (' + payload.action + ') :', e.message);
@@ -5420,6 +5454,7 @@ async function apiCall(payload) {
       const text = await res.text();
       let json = null;
       try { json = JSON.parse(text); } catch(e) {}
+      _authSniff(json);
       if (!strict) return json || { ok: true };
       if (res.ok && json && json.ok) return json;            // écriture confirmée
       if (attempt === 0) { await new Promise(r => setTimeout(r, 700)); continue; }
@@ -5460,6 +5495,8 @@ async function loginViaScript(username, password) {
   showLoader('Connexion...');
   const r = await apiCall({ action: 'login', username, password });
   hideLoader();
+  // Jeton de session : sans lui, le serveur refusera les appels suivants.
+  if (r && r.ok && r.token) _authSet(r.user && r.user.username || username, r.token, r.expiresAt);
   return r;
 }
 

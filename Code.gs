@@ -299,12 +299,145 @@ function _hashPwd_(pwd) {
 }
 
 // ── Sécurité : rate limiting basé sur CacheService ────────
-function _rateLimitCheck_(identifier) {
+function _rateLimitCheck_(identifier, max) {
   var cache = CacheService.getScriptCache();
   var key   = 'rl_' + String(identifier || 'anon').replace(/[^a-zA-Z0-9]/g,'_').substring(0, 40);
   var count = Number(cache.get(key) || 0);
-  if (count >= 60) throw new Error('Trop de requêtes. Réessayez dans une minute.');
+  var ceil  = Number(max) > 0 ? Number(max) : 60;
+  if (count >= ceil) throw new Error('Trop de requêtes. Réessayez dans une minute.');
   cache.put(key, String(count + 1), 60);
+}
+
+// ============================================================
+// SESSIONS — QUI PARLE AU SERVEUR
+// ============================================================
+// Le web app est deploye en ANYONE_ANONYMOUS, parce que les postes et les
+// telephones de la boutique n'ont pas de compte Google. Sans jeton, toute
+// personne connaissant l'URL lisait donc l'ensemble des donnees ET ecrivait :
+// saveUser compris, donc de quoi se fabriquer un admin. La connexion delivre
+// maintenant un jeton, et les trois entrees du serveur (doPost, les deux
+// branches de doGet) le reclament.
+//
+// MODE, propriete de script AUTH_MODE :
+//   permissive (defaut) — un appel sans jeton PASSE mais il est journalise.
+//                          Phase de transition, le temps que tous les postes
+//                          aient la version qui envoie le jeton.
+//   strict              — un appel sans jeton valide est refuse.
+// Le basculement se fait dans l'editeur Apps Script (Parametres du projet,
+// Proprietes du script). Aucune route ne l'expose : une route laisserait
+// precisement celui dont on se protege revenir en arriere.
+const SHEET_SESSIONS   = 'Sessions';
+const SESSION_HEADERS_ = ['Token','Username','Role','Label','CreatedAt','ExpiresAt','LastSeenAt','Revoked'];
+const SESSION_JOURS_   = 60;   // duree de vie : un poste travaille des heures hors ligne
+const SESSION_RENOUV_  = 30;   // echeance repoussee quand il reste moins que ca
+
+// Il faut bien pouvoir se presenter.
+const AUTH_PUBLIC_ = ['ping', 'login', 'logout'];
+// Comptes et structure des donnees : un jeton de caissier n'y touche pas.
+const AUTH_ADMIN_  = ['saveUser','deleteUser','initSheets','setupBackup','migrateCommandeIds',
+                      'migrateDedupDossiers','recalcProgression','recalcRestes',
+                      'diagCommandeErrors','fixCommandeErrors'];
+
+function _authMode_() {
+  try {
+    const m = String(PropertiesService.getScriptProperties().getProperty('AUTH_MODE') || '').trim().toLowerCase();
+    return m === 'strict' ? 'strict' : 'permissive';
+  } catch (e) { return 'permissive'; }
+}
+// Le jeton n'est pas stocke en clair : la feuille n'ouvre donc aucune porte si
+// elle est partagee par erreur. Meme sel que les mots de passe, prefixe a part.
+function _authHash_(token) { return _hashPwd_('tk:' + String(token || '')); }
+function _authSheet_() { return ensureSheet(getSS(), SHEET_SESSIONS, SESSION_HEADERS_); }
+
+// Delivre un jeton a un compte qui vient de prouver son mot de passe.
+function _authIssue_(user) {
+  const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+  const now = new Date(), exp = new Date(Date.now() + SESSION_JOURS_ * 86400000);
+  const sh = _authSheet_();
+  sh.appendRow([_authHash_(token), String(user.username || ''), String(user.role || ''),
+                String(user.label || ''), now.toISOString(), exp.toISOString(), now.toISOString(), 'non']);
+  // La feuille ne doit pas gonfler indefiniment : au-dela de 400 lignes, les
+  // sessions eteintes ou perimees sont retirees.
+  try {
+    const last = sh.getLastRow();
+    if (last > 400) {
+      const rows = sh.getRange(2, 1, last - 1, SESSION_HEADERS_.length).getValues();
+      const nowIso = now.toISOString();
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const morte = String(rows[i][7] || '').toLowerCase() === 'oui' || String(rows[i][5] || '') < nowIso;
+        if (morte) sh.deleteRow(i + 2);
+      }
+    }
+  } catch (e) {}
+  return { token: token, expiresAt: exp.toISOString() };
+}
+
+// Qui est derriere ce jeton ? null s'il est absent, inconnu, revoque ou perime.
+function _authResolve_(token) {
+  if (!token) return null;
+  const h = _authHash_(token);
+  const sh = _authSheet_();
+  const last = sh.getLastRow();
+  if (last <= 1) return null;
+  const rows = sh.getRange(2, 1, last - 1, SESSION_HEADERS_.length).getValues();
+  const nowIso = new Date().toISOString();
+  for (let i = 0; i < rows.length; i++) {
+    if (String(rows[i][0]) !== h) continue;
+    if (String(rows[i][7] || '').toLowerCase() === 'oui') return null;
+    const exp = String(rows[i][5] || '');
+    if (exp && exp < nowIso) return null;
+    const sess = { username: String(rows[i][1]), role: String(rows[i][2]),
+                   label: String(rows[i][3]), row: i + 2 };
+    // Echeance glissante, mais ecrite seulement quand il reste peu : les postes
+    // interrogent le serveur toutes les 30 s, on ne va pas ecrire a chaque appel.
+    try {
+      if (!exp || (new Date(exp).getTime() - Date.now()) / 86400000 < SESSION_RENOUV_) {
+        sh.getRange(sess.row, 6).setValue(new Date(Date.now() + SESSION_JOURS_ * 86400000).toISOString());
+        sh.getRange(sess.row, 7).setValue(nowIso);
+      }
+    } catch (e) {}
+    return sess;
+  }
+  return null;
+}
+
+// Journal des appels sans jeton : au plus un par action et par heure. La phase
+// permissive doit montrer ce qu'il reste a mettre a jour, pas noyer le journal.
+function _authLogAnon_(action, mode) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const key = 'anon_' + String(action).replace(/[^a-zA-Z0-9]/g, '_').substring(0, 40);
+    if (cache.get(key)) return;
+    cache.put(key, '1', 3600);
+    _logAction_('AUTH_SANS_JETON', 'anonyme', 'action: ' + action + ' / mode: ' + mode);
+  } catch (e) {}
+}
+
+// Barriere commune aux trois entrees. { ok:true, session } = l'appel continue ;
+// { ok:false, ... } = reponse a renvoyer telle quelle au client.
+function _authGate_(action, token) {
+  if (AUTH_PUBLIC_.indexOf(action) >= 0) return { ok:true, session:null };
+  const mode = _authMode_();
+  const session = _authResolve_(token);
+  if (!session) {
+    _authLogAnon_(action, mode);
+    if (mode === 'strict') return { ok:false, authRequired:true, error:'Session requise, reconnectez-vous' };
+    return { ok:true, session:null };          // phase permissive : on laisse passer
+  }
+  if (AUTH_ADMIN_.indexOf(action) >= 0 && session.role !== 'admin') {
+    _logAction_('AUTH_REFUS_ROLE', session.username, 'action: ' + action + ' / role: ' + session.role);
+    return { ok:false, error:"Action reservee a l'administrateur" };
+  }
+  return { ok:true, session:session };
+}
+
+// Deconnexion : la session est eteinte cote serveur, le jeton ne vaut plus rien.
+function handleLogout(data) {
+  const sess = _authResolve_((data && data.tk) || '');
+  if (!sess) return { ok:true };               // inconnue ou deja eteinte
+  try { _authSheet_().getRange(sess.row, 8).setValue('oui'); } catch (e) {}
+  _logAction_('LOGOUT', sess.username, '');
+  return { ok:true };
 }
 
 // ============================================================
@@ -315,10 +448,14 @@ function doPost(e) {
     const data = JSON.parse(e.postData.contents);
     _rateLimitCheck_(data.username || data.caissier || data.operateur || 'anon');
     const action = data.action;
+    // Qui parle ? (cf. SESSIONS plus haut : permissive journalise, strict refuse)
+    const gate = _authGate_(action, data.tk);
+    if (!gate.ok) return jsonResp(gate);
     let result;
 
     // POS existant — inchangé
     if      (action === 'login')             result = handleLogin(data);
+    else if (action === 'logout')            result = handleLogout(data);
     else if (action === 'getProducts')       result = handleGetProducts();
     else if (action === 'saveProduct')       result = handleSaveProduct(data);
     else if (action === 'deleteProduct')     result = handleDeleteProduct(data);
@@ -422,8 +559,13 @@ function doGet(e) {
     try {
       const data = JSON.parse(e.parameter.payload);
       const action = data.action;
+      // Qui parle ? C'est par ici que passaient toutes les ecritures anonymes.
+      const gate = _authGate_(action, data.tk);
+      if (!gate.ok) return jsonResp(gate);
       let result;
-      if      (action === 'addSale')           result = handleAddSale(data);
+      // La deconnexion arrive par ce chemin (le client l'envoie comme une ecriture)
+      if      (action === 'logout')            result = handleLogout(data);
+      else if (action === 'addSale')           result = handleAddSale(data);
       else if (action === 'deleteSale')        result = handleDeleteSale(data);
       else if (action === 'saveProduct')       result = handleSaveProduct(data);
       else if (action === 'deleteProduct')     result = handleDeleteProduct(data);
@@ -495,8 +637,12 @@ function doGet(e) {
 
   try {
     const action = e.parameter.action || 'ping';
+    // Qui parle ? (le jeton arrive en &tk=)
+    const gate = _authGate_(action, e.parameter.tk);
+    if (!gate.ok) return jsonResp(gate);
     if (action === 'ping')            return jsonResp({ ok:true, message:'FOREVER MG POS actif ' });
     if (action === 'login')           return jsonResp(handleLogin({ username:e.parameter.username||'', password:e.parameter.password||'' }));
+    if (action === 'logout')          return jsonResp(handleLogout(e.parameter));
     if (action === 'getProducts')     return jsonResp(handleGetProducts());
     if (action === 'getSales')        return jsonResp(handleGetSales(e.parameter));
     if (action === 'getUsers')        return jsonResp(handleGetUsers());
@@ -876,6 +1022,10 @@ function ensureSheet(ss, name, headers) {
 // AUTH — identique à l'original
 // ============================================================
 function handleLogin(data) {
+  // Un mot de passe ne se devine pas a la chaine : 10 essais par minute et par
+  // identifiant. La route GET de connexion n'avait, elle, aucune limite.
+  try { _rateLimitCheck_('login_' + String(data.username || '').toLowerCase(), 10); }
+  catch (e) { return { ok:false, error: e.message }; }
   const ss         = getSS();
   const sh         = ss.getSheetByName(SHEET_USERS);
   if (!sh) return { ok:false, error:'Feuille Utilisateurs introuvable' };
@@ -903,7 +1053,10 @@ function handleLogin(data) {
         try { sh.getRange(i + 1, 2).setValue(inputHash); } catch(e) {}
       }
       _logAction_('LOGIN_OK', r[0], 'Rôle: ' + r[2]);
-      return { ok:true, user:{ username:r[0], role:r[2], label:r[3]||r[0] } };
+      // Jeton de session : c'est lui que le poste presentera a chaque appel.
+      const sess = _authIssue_({ username:r[0], role:r[2], label:r[3]||r[0] });
+      return { ok:true, user:{ username:r[0], role:r[2], label:r[3]||r[0] },
+               token:sess.token, expiresAt:sess.expiresAt };
     }
   }
   _logAction_('LOGIN_FAIL', inputUser, 'Tentative échouée');

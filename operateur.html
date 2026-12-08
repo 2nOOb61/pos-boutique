@@ -803,9 +803,16 @@ function startClock() {
 // ════════════════════════════════════════
 // API
 // ════════════════════════════════════════
+// Jeton de session delivre par la connexion : le serveur ne repond plus a un
+// appel anonyme (cf. bloc SESSIONS de Code.gs). Il vit dans le sessionStorage,
+// a cote du compte, donc fermer l'onglet oblige a se reconnecter.
+function opToken() { return sessionStorage.getItem('op-token') || ''; }
+
 async function apiGet(action, params = {}) {
   let url = GAS_URL + '?action=' + action;
   Object.entries(params).forEach(([k,v]) => url += '&' + k + '=' + encodeURIComponent(v));
+  const tk = opToken();
+  if (tk) url += '&tk=' + encodeURIComponent(tk);
   try {
     const res = await fetch(url);
     return JSON.parse(await res.text());
@@ -814,7 +821,8 @@ async function apiGet(action, params = {}) {
 
 async function apiWrite(payload) {
   try {
-    const url = GAS_URL + '?payload=' + encodeURIComponent(JSON.stringify(payload));
+    const tk = opToken();
+    const url = GAS_URL + '?payload=' + encodeURIComponent(JSON.stringify(tk ? { ...payload, tk } : payload));
     const res = await fetch(url);
     const text = await res.text();
     try { return JSON.parse(text); } catch(e) { return { ok:true }; }
@@ -862,10 +870,13 @@ async function doLogin() {
   }
   currentUser = r.user;
   sessionStorage.setItem('op-user', JSON.stringify(currentUser));
+  if (r.token) sessionStorage.setItem('op-token', r.token);
   enterMain();
 }
 
 function doLogout() {
+  if (opToken()) { try { apiGet('logout', { tk: opToken() }); } catch(e) {} }
+  sessionStorage.removeItem('op-token');
   sessionStorage.removeItem('op-user');
   currentUser = null; tasks = [];
   document.getElementById('loginUser').value = '';
@@ -1735,7 +1746,9 @@ function renderAll() { renderDashboard(); renderTaskList(); renderCircuit(); }
   if (saved) {
     try {
       currentUser = JSON.parse(saved);
-      if (currentUser && ALLOWED_ROLES.includes(currentUser.role)) { enterMain(); return; }
+      // Sans jeton, le serveur refusera tout : autant redemander la connexion
+      // tout de suite plutot que d'ouvrir un ecran qui ne pointera rien.
+      if (currentUser && ALLOWED_ROLES.includes(currentUser.role) && opToken()) { enterMain(); return; }
     } catch(e) {}
   }
   document.getElementById('loginScreen').style.display = 'flex';
