@@ -819,14 +819,74 @@ async function apiGet(action, params = {}) {
   } catch(e) { return null; }
 }
 
+// Ecritures VERIFIEES. Avant, toute reponse illisible — page HTML 404 de l'URL
+// /macros/echo a usage unique, quota, reseau faible — etait comptee comme un succes
+// ({ ok:true }) : le pointage n'arrivait jamais au Sheet alors que l'ecran affichait
+// « Tache demarree », et rien ne le rejouait. On exige donc la confirmation du
+// serveur. Un seul rejeu, et seulement pour les actions idempotentes : elles POSENT
+// un etat sur une ligne existante, les rejouer donne le meme resultat.
+// attribuerTache en est exclue : elle supprime puis recree la tache avec un nouvel
+// identifiant, autant laisser l'operateur redemander lui-meme.
+const OP_REJOUABLES = ['pointerAction', 'setEtapeManuelle'];
+
 async function apiWrite(payload) {
+  const rejouable = OP_REJOUABLES.indexOf(payload && payload.action) >= 0;
+  const tk    = opToken();
+  const corps = encodeURIComponent(JSON.stringify(tk ? { ...payload, tk } : payload));
+  for (let essai = 0; essai < (rejouable ? 2 : 1); essai++) {
+    try {
+      // URL neuve a chaque essai : une /macros/echo deja consommee repondrait 404.
+      const url  = GAS_URL + '?payload=' + corps + '&_cb=' + Date.now() + '_' + essai;
+      const res  = await fetch(url);
+      const text = await res.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch(e) {}
+      if (res.ok && json && json.ok) return json;          // confirme
+      if (json && json.ok === false)  return json;          // le serveur a repondu et refuse
+      if (essai === 0 && rejouable) { await new Promise(r => setTimeout(r, 700)); continue; }
+      console.warn('ecriture non confirmee (' + (payload && payload.action) + ') : HTTP ' + res.status
+                   + ' ' + String(text).substring(0, 120));
+      return null;                                          // null = pas confirme
+    } catch(e) {
+      if (essai === 0 && rejouable) { await new Promise(r => setTimeout(r, 700)); continue; }
+      console.warn('ecriture impossible (' + (payload && payload.action) + ') : ' + e.message);
+      return null;
+    }
+  }
+  return null;
+}
+
+// ── File des pointages non confirmes ──────────────────────
+// Un pointage que le serveur n'a pas confirme n'est pas perdu : il attend ici et
+// repart au cycle de 60 s ou au retour du reseau. Dans le localStorage, pas le
+// sessionStorage : fermer l'onglet en fin de poste ne doit pas effacer un pointage.
+// Un refus argumente du serveur (tache introuvable, action invalide) n'entre pas
+// dans la file — le rejouer ne changerait rien.
+let _opQueue = [];
+function _opQueueSave() { try { localStorage.setItem('op-queue', JSON.stringify(_opQueue)); } catch(e) {} }
+function _opQueueLoad() { try { _opQueue = JSON.parse(localStorage.getItem('op-queue') || '[]') || []; } catch(e) { _opQueue = []; } }
+function _opQueueAdd(payload) { _opQueue.push(payload); _opQueueSave(); }
+function _opEnAttente() { return _opQueue.length; }
+// Vrai quand l'ecriture n'est pas arrivee pour une raison qui peut se resoudre
+// (serveur injoignable, reponse illisible, session a renouveler).
+function _opARejouer(r) { return !r || r.authRequired === true; }
+
+// Rejoue la file DANS L'ORDRE : un START doit rester avant son END.
+let _opFlushEnCours = false;
+async function _flushPointageQueue() {
+  if (_opFlushEnCours || !_opQueue.length) return;
+  _opFlushEnCours = true;
+  let envoyes = 0, abandonnes = 0;
   try {
-    const tk = opToken();
-    const url = GAS_URL + '?payload=' + encodeURIComponent(JSON.stringify(tk ? { ...payload, tk } : payload));
-    const res = await fetch(url);
-    const text = await res.text();
-    try { return JSON.parse(text); } catch(e) { return { ok:true }; }
-  } catch(e) { return null; }
+    while (_opQueue.length) {
+      const r = await apiWrite(_opQueue[0]);
+      if (r && r.ok)        { _opQueue.shift(); _opQueueSave(); envoyes++;    continue; }
+      if (!_opARejouer(r))  { _opQueue.shift(); _opQueueSave(); abandonnes++; continue; }
+      break;   // pas confirme ou session a renouveler : la file reste intacte
+    }
+  } finally { _opFlushEnCours = false; }
+  if (abandonnes) showToast(abandonnes + ' pointage(s) refuse(s) par le serveur — revoyez la tache', 'error');
+  if (envoyes)    { showToast(envoyes + ' pointage(s) en attente envoye(s)', 'success'); loadTasks(); }
 }
 
 // ════════════════════════════════════════
@@ -903,10 +963,17 @@ function enterMain() {
   renderAll();
 
   startClock();
+  _opQueueLoad();
+  if (_opEnAttente()) showToast(_opEnAttente() + ' pointage(s) en attente d\'envoi', 'warning');
   loadTasks();
+  _flushPointageQueue();
   setInterval(() => {
+    // La file part MEME onglet masque : l'atelier quitte l'ecran des que la tache
+    // est pointee, et l'envoi ne doit pas attendre son retour.
+    _flushPointageQueue();
     if (document.visibilityState !== 'hidden') loadTasks();
   }, 60000);
+  window.addEventListener('online', () => _flushPointageQueue());
 }
 
 // ════════════════════════════════════════
@@ -1213,15 +1280,25 @@ function renderTaskCard(t) {
 // ════════════════════════════════════════
 async function startTask(tacheId) {
   showLoader();
-  const r = await apiWrite({ action:'pointerAction', tacheId, action_:'START' });
+  const charge = { action:'pointerAction', tacheId, action_:'START' };
+  const r = await apiWrite(charge);
   hideLoader();
-  if (r && r.ok) {
+  const avancerLocal = () => {
     const t = _findTask(tacheId);
     if (t) { t.statut = 'EN_COURS'; t.dateDebut = new Date().toLocaleString('fr-FR'); }
     renderAll();
+  };
+  if (r && r.ok) {
+    avancerLocal();
     showToast('Tâche démarrée', 'success');
+  } else if (_opARejouer(r)) {
+    // Non confirme : le pointage attend dans la file et partira tout seul. On
+    // avance quand meme l'ecran, sinon l'operateur reclique pour rien.
+    _opQueueAdd(charge);
+    avancerLocal();
+    showToast('Démarrage enregistré — envoi en attente (' + _opEnAttente() + ')', 'warning');
   } else {
-    showToast('Erreur lors du démarrage', 'error');
+    showToast('Démarrage refusé : ' + (r.error || 'tâche introuvable'), 'error');
   }
 }
 
@@ -1249,21 +1326,29 @@ async function confirmStop() {
   const comment = document.getElementById('stopComment').value.trim();
   closeStopModal();
   showLoader();
-  const r = await apiWrite({
-    action:'pointerAction', tacheId,
-    action_:'END', etapeCode:t.etapeCode, commentaire:comment
-  });
+  const charge = { action:'pointerAction', tacheId,
+                   action_:'END', etapeCode:t.etapeCode, commentaire:comment };
+  const r = await apiWrite(charge);
   hideLoader();
-  if (r && r.ok) {
+  const terminerLocal = () => {
     t.statut = 'TERMINE';
     t.dateFin = new Date().toLocaleDateString('fr-FR');
     if (comment) t.commentaire = comment;
     const orderMap = { EN_COURS:0, A_FAIRE:1, TERMINE:2 };
     tasks.sort((a,b) => (orderMap[a.statut]??3) - (orderMap[b.statut]??3));
     renderAll();
+  };
+  if (r && r.ok) {
+    terminerLocal();
     showToast('Tâche terminée', 'success');
+  } else if (_opARejouer(r)) {
+    // La fin de tache est ce qui fait avancer le dossier : elle ne doit surtout
+    // pas se perdre parce que le reseau de l'atelier a hoquete.
+    _opQueueAdd(charge);
+    terminerLocal();
+    showToast('Fin enregistrée — envoi en attente (' + _opEnAttente() + ')', 'warning');
   } else {
-    showToast('Erreur lors de la finalisation', 'error');
+    showToast('Finalisation refusée : ' + (r.error || 'tâche introuvable'), 'error');
   }
 }
 
@@ -1689,13 +1774,17 @@ function _circRow(d, s, i, myIdx) {
 async function setEtatManuel(dossierId, code, statut) {
   const lab = (ETATS_MANUELS.find(x => x.code === statut) || {}).label;
   showLoader();
-  const r = await apiWrite({
-    action:'setEtapeManuelle', id:dossierId, etapeCode:code, statut:statut,
-    par:(currentUser.label || currentUser.username || '')
-  });
+  const charge = { action:'setEtapeManuelle', id:dossierId, etapeCode:code, statut:statut,
+                   par:(currentUser.label || currentUser.username || '') };
+  const r = await apiWrite(charge);
   hideLoader();
   if (!r || !r.ok) {
-    showToast('Erreur : ' + ((r && r.error) || 'connexion impossible'), 'error');
+    if (_opARejouer(r)) {
+      _opQueueAdd(charge);
+      showToast('État « ' + (lab || statut) + ' » enregistré — envoi en attente (' + _opEnAttente() + ')', 'warning');
+    } else {
+      showToast('Erreur : ' + r.error, 'error');
+    }
     return;
   }
   const d = dossiers.find(x => x.id === dossierId);
@@ -1732,7 +1821,9 @@ async function prendreEtape(dossierId, code) {
     circOpen[dossierId] = true;
     await loadTasks();   // récupère l'id réel de la tâche créée, pour pouvoir pointer
   } else {
-    showToast('Erreur : ' + ((r && r.error) || 'connexion impossible'), 'error');
+    // Pas de file ici : attribuerTache recree la tache avec un autre identifiant,
+    // la rejouer sans que l'operateur le sache brouillerait les cartes.
+    showToast('Non pris : ' + ((r && r.error) || "le serveur n'a pas confirmé, réessayez"), 'error');
   }
 }
 
