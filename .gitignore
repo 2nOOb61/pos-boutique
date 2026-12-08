@@ -1,2 +1,9 @@
 .claude/skills/
 catalogue/.cache/
+
+# Exports finance : ils portent des noms, des contacts et des soldes de clients.
+# Le depot est public, ces fichiers restent donc en local.
+controle-soldes-non-journalises.csv
+correction-restes-*.csv
+simulation-ecarts-soldes.csv
+Rapport-creances-*.pdf
