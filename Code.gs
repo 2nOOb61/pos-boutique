@@ -2884,77 +2884,120 @@ function _fmtDateFr_(v) {
   return String(v);
 }
 
+// LECTURE PAR FENÊTRE. L'ancienne version lisait la feuille ENTIÈRE à chaque appel
+// puis n'en renvoyait qu'une tranche : le client charge par pages de 100, donc
+// 1100 commandes = 12 relectures complètes (8 à 66 s chacune, mesuré) avant que la
+// page Commandes n'affiche quoi que ce soit de neuf. Une commande créée à l'instant
+// n'apparaissait donc que plusieurs minutes plus tard — alors que l'Attribution, qui
+// ne fait qu'UN appel sur la feuille Dossiers, montrait son dossier tout de suite.
+// On ne lit plus que la colonne des ID (pour l'ordre et la numérotation stable),
+// puis le seul bloc de lignes réellement demandé.
 function handleGetCommandes(data) {
   const sh = getSS().getSheetByName(SHEET_COMMANDES);
   if (!sh) return { ok:true, commandes:[], total:0 };
-  const rows = sh.getDataRange().getValues();
-  // Détecter l'ancien format (colonne 3 = Fournisseur) vs nouveau (colonne 3 = Caissier)
-  const isOldFormat = rows.length > 0 && String(rows[0][2] || '').toLowerCase() === 'fournisseur';
-  if (isOldFormat) return { ok:true, commandes:[], total:0 };
-  const map = {}, order = [];
-  for (let i = 1; i < rows.length; i++) {
-    const r = rows[i];
-    if (!r[0]) continue;
-    const id = String(r[0]);
-    const rawStatut = String(r[19] || '');
-    const status = (rawStatut === 'Terminée' || rawStatut === 'completed') ? 'completed'
-                 : (rawStatut === 'Annulée'  || rawStatut === 'cancelled')  ? 'cancelled'
-                 : 'pending';
-    if (!map[id]) {
-      map[id] = {
-        id, date: r[1], caissier: String(r[2]||''),
-        clientName: String(r[3]||''), clientContact: String(r[4]||''),
-        items: [],
-        deliveryMode: String(r[6]||'retrait'), adresseLivraison: String(r[7]||''),
-        fraisLivraison: Number(r[8])||0, dateLivraison: _fmtDateCell_(r[9]),
-        subtotal: Number(r[10])||0, remise: Number(r[11])||0,
-        total: Number(r[12])||0, accompte: Number(r[13])||0, restant: Number(r[14])||0,
-        depositMethod: String(r[15]||''), depositProvider: String(r[16]||''), depositRef: String(r[17]||''),
-        notes: String(r[18]||''),
-        status, statut: rawStatut,
-        dateFinalisation: r[20] || null, saleId: r[21] || null,
-        dateLivraisonProd: _fmtDateCell_(r[22]),
-        dateBAT: _fmtDateCell_(r[23]),
-        attachments: _parseAttachments_(r[24]),
-        remarque: String(r[25]||''),
-        poles: _parsePoles_(r[26]),   // col 27 = Poles (JSON array de clés)
-        finaliseParUser:  String(r[27]||''),  // col 28 = qui a finalisé (username)
-        finaliseParLabel: String(r[28]||''),  // col 29 = qui a finalisé (libellé)
-        photos: []
-      };
-      order.push(id);
-    }
-    // Reconstruire items depuis la colonne Articles (format "nom×qty@prix")
-    const articlesStr = String(r[5]||'');
-    if (articlesStr && map[id].items.length === 0) {
-      // Personnalisation par article (col 30, JSON aligné par index) — repli [] si absente/legacy
-      let persoArr = [];
-      try { persoArr = r[29] ? JSON.parse(String(r[29])) : []; } catch(e) { persoArr = []; }
-      if (!Array.isArray(persoArr)) persoArr = [];
-      map[id].items = articlesStr.split('|').map((s, idx) => {
-        const m = s.match(/^(.+)×(\d+)@(\d+)$/);
-        const it = m ? { name:m[1], qty:Number(m[2]), price:Number(m[3]) } : { name:s, qty:1, price:0 };
-        if (persoArr[idx]) it.perso = String(persoArr[idx]);
-        return it;
-      }).filter(i => i.name);
-    }
+  const lastRow = sh.getLastRow(), lastCol = sh.getLastColumn();
+  if (lastRow < 2 || lastCol < 3) return { ok:true, commandes:[], total:0 };
+  // Ancien format (colonne 3 = Fournisseur) vs nouveau (colonne 3 = Caissier)
+  if (String(sh.getRange(1, 3).getValue() || '').toLowerCase() === 'fournisseur') {
+    return { ok:true, commandes:[], total:0 };
   }
-  // Numéro de séquence STABLE (CMD-NNN) = position dans l'ordre d'insertion de la
-  // feuille (= ordre de création), calculé sur la liste COMPLÈTE côté serveur.
-  // ⇒ identique sur TOUS les postes, même quand le client charge par tranches
-  // (pagination) ou n'a pas encore synchronisé toutes les commandes. Remplace le
-  // rang recalculé localement (variait d'un opérateur à l'autre selon les données
-  // chargées → réf. incohérentes en Attribution/Production).
-  order.forEach((id, idx) => { map[id].seq = idx + 1; });
-  // Ordre canonique : plus récent en tête (reverse de l'ordre feuille)
-  const all = order.map(id => map[id]).reverse();
-  // Pagination optionnelle (chargement en tranches côté client pour éviter que la
-  // réponse complète — ~450 Ko — ne timeout sur réseau faible). Sans `limit`,
-  // renvoie tout (rétro-compatible avec l'ancien frontend).
-  const offset = Math.max(0, Number(data && data.offset) || 0);
-  const limit  = Number(data && data.limit) || 0;
-  const page   = limit > 0 ? all.slice(offset, offset + limit) : all;
-  return { ok:true, commandes: page, total: all.length };
+
+  // 1) Ordre de la feuille = ordre de création → numéro de séquence STABLE (CMD-NNN),
+  // calculé sur la liste COMPLÈTE, donc identique sur TOUS les postes quelle que soit
+  // la tranche chargée (sinon les réf. divergent en Attribution/Production). Une seule
+  // colonne lue : ~30 fois moins de cellules qu'une lecture complète de la feuille.
+  const ids = sh.getRange(2, 1, lastRow - 1, 1).getValues();
+  const order = [], rowsById = {};
+  for (let i = 0; i < ids.length; i++) {
+    if (!ids[i][0]) continue;
+    const id = String(ids[i][0]);
+    if (!rowsById[id]) { rowsById[id] = []; order.push(id); }
+    rowsById[id].push(i + 2);            // n° de ligne dans la feuille
+  }
+  const total = order.length;
+  const seq = {};
+  order.forEach((id, idx) => { seq[id] = idx + 1; });
+
+  // 2) Ordre canonique : plus récent en tête. Pagination optionnelle — sans `limit`,
+  // tout est renvoyé (rétro-compatible avec l'ancien frontend).
+  const canon   = order.slice().reverse();
+  const offset  = Math.max(0, Number(data && data.offset) || 0);
+  const limit   = Number(data && data.limit) || 0;
+  const pageIds = limit > 0 ? canon.slice(offset, offset + limit) : canon;
+  if (!pageIds.length) return { ok:true, commandes:[], total:total };
+
+  // 3) Lecture bornée aux lignes de la page. Elles sont presque toujours contiguës
+  // (une page = une tranche de la feuille) ; un id en doublon posé bien plus loin
+  // ferait sinon relire tout l'intervalle, donc on lit par segments dès que le trou
+  // dépasse 25 lignes — un getValues de plus coûte moins que 1000 cellules inutiles.
+  const nCols = Math.min(lastCol, 30);   // col 30 = PersoItems, la dernière lue ici
+  const besoin = [];
+  pageIds.forEach(id => rowsById[id].forEach(rw => besoin.push(rw)));
+  besoin.sort((a, b) => a - b);
+  const parLigne = {};
+  let seg = 0;
+  while (seg < besoin.length) {
+    let fin = seg;
+    while (fin + 1 < besoin.length && besoin[fin + 1] - besoin[fin] <= 25) fin++;
+    const r0 = besoin[seg], nR = besoin[fin] - r0 + 1;
+    const bloc = sh.getRange(r0, 1, nR, nCols).getValues();
+    for (let k = seg; k <= fin; k++) parLigne[besoin[k]] = bloc[besoin[k] - r0];
+    seg = fin + 1;
+  }
+
+  const commandes = pageIds.map(id =>
+    _commandeFromRows_(id, rowsById[id].map(rw => parLigne[rw]), seq[id]));
+  return { ok:true, commandes: commandes, total: total };
+}
+
+// Une commande depuis ses lignes de feuille. La première porte les champs ; une
+// éventuelle ligne en doublon ne sert qu'à retrouver les articles quand la première
+// n'en a pas (même règle que l'ancienne reconstruction par balayage).
+function _commandeFromRows_(id, rws, seq) {
+  const r = rws[0] || [];
+  const rawStatut = String(r[19] || '');
+  const status = (rawStatut === 'Terminée' || rawStatut === 'completed') ? 'completed'
+               : (rawStatut === 'Annulée'  || rawStatut === 'cancelled')  ? 'cancelled'
+               : 'pending';
+  const c = {
+    id: id, date: r[1], caissier: String(r[2]||''),
+    clientName: String(r[3]||''), clientContact: String(r[4]||''),
+    items: [],
+    deliveryMode: String(r[6]||'retrait'), adresseLivraison: String(r[7]||''),
+    fraisLivraison: Number(r[8])||0, dateLivraison: _fmtDateCell_(r[9]),
+    subtotal: Number(r[10])||0, remise: Number(r[11])||0,
+    total: Number(r[12])||0, accompte: Number(r[13])||0, restant: Number(r[14])||0,
+    depositMethod: String(r[15]||''), depositProvider: String(r[16]||''), depositRef: String(r[17]||''),
+    notes: String(r[18]||''),
+    status: status, statut: rawStatut,
+    dateFinalisation: r[20] || null, saleId: r[21] || null,
+    dateLivraisonProd: _fmtDateCell_(r[22]),
+    dateBAT: _fmtDateCell_(r[23]),
+    attachments: _parseAttachments_(r[24]),
+    remarque: String(r[25]||''),
+    poles: _parsePoles_(r[26]),            // col 27 = Poles (JSON array de clés)
+    finaliseParUser:  String(r[27]||''),   // col 28 = qui a finalisé (username)
+    finaliseParLabel: String(r[28]||''),   // col 29 = qui a finalisé (libellé)
+    photos: [],
+    seq: seq
+  };
+  // Articles depuis la colonne Articles (format "nom×qty@prix" séparé par |)
+  for (let i = 0; i < rws.length; i++) {
+    const articlesStr = String(rws[i][5] || '');
+    if (!articlesStr) continue;
+    // Personnalisation par article (col 30, JSON aligné par index) — repli [] si absente/legacy
+    let persoArr = [];
+    try { persoArr = rws[i][29] ? JSON.parse(String(rws[i][29])) : []; } catch(e) { persoArr = []; }
+    if (!Array.isArray(persoArr)) persoArr = [];
+    c.items = articlesStr.split('|').map((s, idx) => {
+      const m = s.match(/^(.+)×(\d+)@(\d+)$/);
+      const it = m ? { name:m[1], qty:Number(m[2]), price:Number(m[3]) } : { name:s, qty:1, price:0 };
+      if (persoArr[idx]) it.perso = String(persoArr[idx]);
+      return it;
+    }).filter(it => it.name);
+    break;
+  }
+  return c;
 }
 
 // Détecte les cellules en erreur (#ERROR!, #REF!…) de la feuille Commandes + leur formule

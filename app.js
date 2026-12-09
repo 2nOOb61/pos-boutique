@@ -7731,7 +7731,12 @@ async function _autoRefreshCommandes() {
   _lastCmdRefresh = now;
   const btn = document.getElementById('cmdRefreshBtn');
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Actualisation...'; }
-  try { await loadCommandesFromScript(); await loadModifsFromScript(); }
+  // Affichage dès la PREMIÈRE tranche (la plus récente) : les commandes du jour
+  // apparaissent en quelques secondes au lieu d'attendre les douze pages. On ne
+  // redessine pas à chaque tranche — le reste arrive sous les doigts de l'opérateur,
+  // le rendu final de `finally` s'en charge.
+  try { await loadCommandesFromScript(i => { if (i === 0) { renderCommandes(); updateCmdBadge(); } });
+        await loadModifsFromScript(); }
   catch(e) { showToast(' Erreur chargement commandes', 'error'); }
   finally {
     if (btn) { btn.disabled = false; btn.textContent = ' Actualiser'; }
@@ -9907,64 +9912,77 @@ async function loadModifsFromScript() {
   if (r && r.ok && Array.isArray(r.modifs)) commandeMods = r.modifs;
 }
 
-async function loadCommandesFromScript() {
+// Fusion d'UNE tranche reçue du serveur dans la liste locale. Extraite de la boucle
+// de chargement pour pouvoir fusionner — et afficher — tranche par tranche : avec
+// 1100 commandes, attendre les 12 pages voulait dire une à plusieurs minutes avant
+// de voir la commande qu'un collègue vient de créer (la page affichait pendant tout
+// ce temps son cache local, d'où « le dossier est en Attribution mais la commande
+// n'est pas dans Commandes »). Les commandes absentes de la tranche sont CONSERVÉES :
+// on n'écrase jamais le local avec une page partielle.
+function _mergeCommandesBatch(batch) {
+  if (!Array.isArray(batch) || !batch.length) return 0;
+  const byId = new Map((Array.isArray(commandes) ? commandes : []).map(c => [String(c.id), c]));
+  batch.forEach(c => {
+    const local = byId.get(String(c.id));
+    // Édition de date très récente non encore propagée (GAS peut renvoyer l'ancienne
+    // valeur le temps que l'écriture + l'edge-cache se règlent) → garder le local 20 s.
+    const freshEdit = local && local._dateEditedAt && (Date.now() - local._dateEditedAt < 20000);
+    // Pièces jointes = UNION dédupliquée serveur (Drive/Sheet) + local. Ne jamais
+    // écraser : le local peut détenir des PJ déjà sur Drive mais pas encore persistées
+    // au Sheet (persistance échouée) ; le serveur peut détenir des PJ d'un autre poste.
+    const mergedAtts = _mergeAttById(c.attachments, local?.attachments);
+    // Auto-réparation rétroactive : PJ déjà sur Drive (fileId) présentes en local mais
+    // absentes du Sheet → reprogrammer la persistance pour qu'elles deviennent visibles
+    // par TOUS les postes (répare les commandes cassées par un ancien échec de sync).
+    const _srvIds = new Set((c.attachments || []).map(a => a && a.fileId).filter(Boolean));
+    const _localDrive = (local?.attachments || []).filter(a => a && a.fileId && !_srvIds.has(a.fileId));
+    if (_localDrive.length) _enqueueCmdAttJob(c.id, mergedAtts);
+    byId.set(String(c.id), {
+      ...c,
+      // Réinjecter photos et dossierId locaux (GAS ne les stocke pas)
+      photos:      (local?.photos?.length      ? local.photos      : c.photos)      || [],
+      attachments: mergedAtts,
+      dossierId: local?.dossierId || c.dossierId || '',
+      ...(freshEdit ? {
+        dateLivraison:     local.dateLivraison,
+        dateLivraisonProd: local.dateLivraisonProd,
+        dateBAT:           local.dateBAT,
+        _dateEditedAt:     local._dateEditedAt
+      } : {}),
+    });
+  });
+  commandes = [...byId.values()];
+  commandes.sort((a, b) => (parseSaleDate(b.date)||0) - (parseSaleDate(a.date)||0));
+  if (commandes.length > 0) nextCommandeId = Math.max(...commandes.map(c => Number(c.id))) + 1;
+  return batch.length;
+}
+
+// `onPage(indexDeLaTranche)` est appelé après CHAQUE tranche fusionnée : l'appelant
+// peut redessiner dès la première (la plus récente : les commandes du jour y sont)
+// sans attendre la fin du chargement complet.
+async function loadCommandesFromScript(onPage) {
   if (!APPS_SCRIPT_URL) return;
   // Chargement EN TRANCHES : la réponse complète (~450 Ko) timeout sur réseau
   // faible → l'URL /macros/echo à usage unique renvoyait 404/HTML. On récupère
-  // par pages de PAGE commandes (réponses ~90 Ko, fiables), puis on fusionne.
+  // par pages de PAGE commandes (réponses ~90 Ko, fiables), de la plus récente à
+  // la plus ancienne, et chaque page est fusionnée dès son arrivée.
   const PAGE = 100;
-  let remote = [], offset = 0, gotResponse = false;
+  let offset = 0, recu = 0, gotResponse = false;
   for (let guard = 0; guard < 500; guard++) { // garde-fou anti-boucle infinie
     const rp = await apiCall({ action: 'getCommandes', limit: PAGE, offset });
     if (!rp || !rp.ok || !Array.isArray(rp.commandes)) break;
     gotResponse = true;
-    remote = remote.concat(rp.commandes);
+    recu += rp.commandes.length;
+    // Le doublon éventuel (commande ajoutée pendant la pagination → offset décalé)
+    // est absorbé par la fusion : elle indexe par id.
+    _mergeCommandesBatch(rp.commandes);
+    if (typeof onPage === 'function') { try { onPage(guard); } catch(e) {} }
     if (rp.commandes.length < PAGE) break;                       // dernière page
-    if (typeof rp.total === 'number' && remote.length >= rp.total) break;
+    if (typeof rp.total === 'number' && recu >= rp.total) break;
     offset += PAGE;
   }
   // Échec réseau total (aucune page reçue) → garder le cache local intact
   if (!gotResponse) return;
-  // Dédoublonnage (une commande ajoutée pendant la pagination peut décaler l'offset)
-  const _seen = new Set();
-  remote = remote.filter(c => { const k = String(c.id); if (_seen.has(k)) return false; _seen.add(k); return true; });
-  const r = { ok:true, commandes: remote };
-  if (r && r.ok && Array.isArray(r.commandes) && r.commandes.length > 0) {
-    const sheetIds  = new Set(r.commandes.map(c => String(c.id)));
-    const localOnly = commandes.filter(c => !sheetIds.has(String(c.id)));
-    // Réinjecter photos et dossierId locaux (GAS ne les stocke pas)
-    const merged = r.commandes.map(c => {
-      const local = commandes.find(lc => String(lc.id) === String(c.id));
-      // Édition de date très récente non encore propagée (GAS peut renvoyer l'ancienne
-      // valeur le temps que l'écriture + l'edge-cache se règlent) → garder le local 20 s.
-      const freshEdit = local && local._dateEditedAt && (Date.now() - local._dateEditedAt < 20000);
-      // Pièces jointes = UNION dédupliquée serveur (Drive/Sheet) + local. Ne jamais
-      // écraser : le local peut détenir des PJ déjà sur Drive mais pas encore persistées
-      // au Sheet (persistance échouée) ; le serveur peut détenir des PJ d'un autre poste.
-      const mergedAtts = _mergeAttById(c.attachments, local?.attachments);
-      // Auto-réparation rétroactive : PJ déjà sur Drive (fileId) présentes en local mais
-      // absentes du Sheet → reprogrammer la persistance pour qu'elles deviennent visibles
-      // par TOUS les postes (répare les commandes cassées par un ancien échec de sync).
-      const _srvIds = new Set((c.attachments || []).map(a => a && a.fileId).filter(Boolean));
-      const _localDrive = (local?.attachments || []).filter(a => a && a.fileId && !_srvIds.has(a.fileId));
-      if (_localDrive.length) _enqueueCmdAttJob(c.id, mergedAtts);
-      return {
-        ...c,
-        photos:      (local?.photos?.length      ? local.photos      : c.photos)      || [],
-        attachments: mergedAtts,
-        dossierId: local?.dossierId || c.dossierId || '',
-        ...(freshEdit ? {
-          dateLivraison:     local.dateLivraison,
-          dateLivraisonProd: local.dateLivraisonProd,
-          dateBAT:           local.dateBAT,
-          _dateEditedAt:     local._dateEditedAt
-        } : {}),
-      };
-    });
-    commandes = [...merged, ...localOnly];
-    commandes.sort((a, b) => (parseSaleDate(b.date)||0) - (parseSaleDate(a.date)||0));
-    if (commandes.length > 0) nextCommandeId = Math.max(...commandes.map(c => Number(c.id))) + 1;
-  }
   saveData();
 }
 
