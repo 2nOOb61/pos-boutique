@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '250 · 2026-12-04';
+const APP_VERSION = '255 · 2026-12-09';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
