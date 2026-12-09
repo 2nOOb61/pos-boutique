@@ -704,6 +704,7 @@ async function doLogin() {
         .then(() => _flushClibQueue().catch(() => {}))
         .then(() => _flushLivQueue().catch(() => {}))
         .then(() => _flushEncQueue().catch(() => {}))
+        .then(() => _flushCmdQueue().catch(() => {}))
         .then(() => _flushReportQueue().catch(() => {}))
         .then(() => {
           saveData(); // Persister l'état fusionné
@@ -4460,6 +4461,7 @@ function initPWA() {
     try { _flushClibQueue();     } catch(e) {} // courses libres saisies hors ligne
     try { _flushLivQueue();      } catch(e) {} // départs / retours marqués hors ligne
     try { _flushEncQueue();      } catch(e) {} // encaissements dont l'écriture serveur a échoué
+    try { _flushCmdQueue();      } catch(e) {} // commandes dont l'écriture n'a jamais été confirmée
     // Écritures historiques jamais remontées (antérieures à la file de reprise) :
     // on se contente de les DÉTECTER, la remontée reste un geste explicite.
     try { reconVerifier(true);   } catch(e) {}
@@ -5162,6 +5164,7 @@ async function syncPendingOfflineSales() {
 
 function updatePendingBadge() {
   try { updateDeliveryBadge(); } catch(e) {}
+  try { _updateCmdPendingBadge(); } catch(e) {}
   const pending = JSON.parse(localStorage.getItem('pos-pending-sales') || '[]');
   const badge = document.getElementById('pendingBadge');
   if (!badge) return;
@@ -5422,27 +5425,48 @@ async function apiCall(payload) {
   // que « envoyé au client », « validé » ou les retours du commercial n'arrivaient
   // jamais à la PAO. On ne le fait QUE pour les actions idempotentes (upsert par ID
   // ou dédoublonnées côté serveur) : les rejouer ne crée aucun doublon.
-  const strictWrites = ['addBat', 'saveNotif'];
+  // addCommande / updateCommande en font partie : une commande dont l'écriture
+  // n'était pas vérifiée restait visible chez celui qui l'a saisie (le cache local
+  // la garde) et nulle part ailleurs, alors que son dossier de production, écrit
+  // AVANT par saveDossier, apparaissait sur tous les postes — un dossier orphelin,
+  // sans commande. Les deux sont dédoublonnées côté serveur (addCommande par id et
+  // par uid, col 31 ; updateCommande par uid, et c'est un écrasement de champs par
+  // id), donc les rejouer n'écrit jamais deux fois.
+  const strictWrites = ['addBat', 'saveNotif', 'addCommande', 'updateCommande'];
   const strict = strictWrites.includes(payload.action);
   // Le jeton voyage avec chaque ecriture.
   const sent = _authToken() ? { ...payload, tk: _authToken() } : payload;
   const encoded = encodeURIComponent(JSON.stringify(sent));
   // Payload trop long pour une URL (retours détaillés, beaucoup de fichiers d'épreuve) :
   // au-delà de ~8 Ko l'URL est tronquée et l'écriture est perdue → passer en POST.
+  // Une commande chargée (beaucoup d'articles, une personnalisation par article,
+  // des notes) dépasse facilement ce seuil : sans ce repli, l'URL était tronquée
+  // et l'écriture perdue. Même exigence qu'en GET : une réponse illisible n'est
+  // pas un succès, et on réessaie une fois avant de rendre la main à la file.
   if (strict && encoded.length > 7000) {
-    try {
-      const res  = await fetch(APPS_SCRIPT_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(sent)
-      });
-      const text = await res.text();
-      try { const j = JSON.parse(text); _authSniff(j); return (res.ok && j && j.ok) ? j : (j || null); }
-      catch(e) { return null; }
-    } catch(e) {
-      console.warn('apiCall POST (' + payload.action + ') :', e.message);
-      return null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res  = await fetch(APPS_SCRIPT_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(sent)
+        });
+        const text = await res.text();
+        let j = null;
+        try { j = JSON.parse(text); } catch(e) {}
+        _authSniff(j);
+        if (res.ok && j && j.ok) return j;                   // écriture confirmée
+        if (attempt === 0) { await new Promise(r => setTimeout(r, 700)); continue; }
+        console.warn('écriture POST non confirmée (' + payload.action + ') : HTTP '
+                     + res.status + ' ' + String(text).substring(0, 120));
+        return j || null;   // null = à rejouer par la file d'attente de l'appelant
+      } catch(e) {
+        if (attempt === 0) { await new Promise(r => setTimeout(r, 700)); continue; }
+        console.warn('apiCall POST (' + payload.action + ') :', e.message);
+        return null;
+      }
     }
+    return null;
   }
   for (let attempt = 0; attempt < (strict ? 2 : 1); attempt++) {
     try {
@@ -9532,10 +9556,35 @@ function rejectCommandeModif(modId) {
 // ============================================================
 // COMMANDES — SYNC GOOGLE SHEETS
 // ============================================================
-async function syncCommandeToSheets(cmd) {
-  if (!APPS_SCRIPT_URL) return;
-  // Exclure les photos base64 du payload GAS
-  const payload = {
+// ── File de reprise : écriture d'une commande vers le Sheet ───────────────
+// Avant, un échec ne laissait qu'un console.warn et un toast : aucune reprise.
+// Et comme le cache local garde les commandes absentes de la feuille, celui qui
+// l'avait saisie continuait de la voir — personne d'autre. Le dossier de
+// production, lui, était déjà parti (saveDossier, AVANT la commande) : il
+// s'affichait en Attribution sur tous les postes sans commande derrière.
+//
+// Même modèle que _encQueuePush / _flushEncQueue : une clé localStorage, un
+// rejeu avec le MÊME uid. L'uid est ce qui rend la reprise sûre — côté serveur
+// _addCommande_ refuse d'écrire deux fois le même id (col 1) ou le même uid
+// (col 31) et répond { ok:true, dedup:true }.
+const _CMD_QUEUE_KEY = 'pos-pending-commandes';
+function _cmdQueueRead(){ try { return JSON.parse(localStorage.getItem(_CMD_QUEUE_KEY) || '[]'); } catch(e) { return []; } }
+function _cmdQueueWrite(q){ try { localStorage.setItem(_CMD_QUEUE_KEY, JSON.stringify((q || []).slice(-200))); } catch(e) {} }
+function _cmdQueuePush(job){
+  if (!job || !job.uid) return;
+  const q = _cmdQueueRead().filter(x => x && String(x.uid) !== String(job.uid));
+  q.push(job); _cmdQueueWrite(q);
+}
+function _cmdQueueDrop(uid){
+  if (!uid) return;
+  _cmdQueueWrite(_cmdQueueRead().filter(x => x && String(x.uid) !== String(uid)));
+}
+function _cmdQueueCount(){ return _cmdQueueRead().length; }
+
+// Le payload envoyé au Sheet, sans les photos base64 (elles montent sur Drive à
+// part). Extrait pour que la file puisse reconstruire exactement le même envoi.
+function _cmdSheetPayload(cmd) {
+  return {
     id:              cmd.id,
     date:            cmd.date,
     caissier:        cmd.caissier,
@@ -9561,16 +9610,114 @@ async function syncCommandeToSheets(cmd) {
     // Pièces jointes déjà sur Drive (metadata seulement, jamais le base64)
     attachments:     (cmd.attachments || []).filter(a => a && a.fileId),
   };
+}
+
+// La feuille a confirmé : on retire le marqueur et la ligne de la file.
+function _cmdSyncConfirme(cmd, uid) {
+  _cmdQueueDrop(uid);
+  if (cmd && String(cmd._syncPending || '') === String(uid)) delete cmd._syncPending;
+  try { saveData(); } catch(_) {}
+}
+
+// Réparation rétroactive : une commande encore marquée « jamais confirmée »
+// mais absente de la file (file perdue, onglet fermé avant l'écriture de la
+// file, version antérieure à cette reprise) y retourne. On s'appuie sur le seul
+// marqueur, posé à la création et retiré à la confirmation : une commande
+// légitimement supprimée côté Sheet a, elle, été confirmée un jour — son
+// marqueur est parti, on ne la réécrit donc jamais.
+function _cmdQueueRepair() {
+  if (!Array.isArray(commandes) || !commandes.length) return 0;
+  const dansLaFile = new Set(_cmdQueueRead().map(j => String((j && j.uid) || '')));
+  let ajoutees = 0;
+  commandes.forEach(c => {
+    const uid = c && c._syncPending;
+    if (!uid || dansLaFile.has(String(uid))) return;
+    _cmdQueuePush({ id: c.id, uid: String(uid), commande: _cmdSheetPayload(c), ts: Date.now() });
+    dansLaFile.add(String(uid));
+    ajoutees++;
+  });
+  return ajoutees;
+}
+
+// Rejoue les commandes non confirmées. Appelée au retour de connexion, par le
+// polling 30 s et par la chaîne de reprise de l'ouverture de session.
+// Un seul passage à la fois : le polling (30 s) peut revenir pendant qu'une
+// reprise lente est encore en vol, et deux passages concurrents se remettraient
+// mutuellement leurs lignes en file (sans rien dupliquer côté Sheet, grâce à
+// l'uid, mais en brouillant le compte affiché).
+let _cmdFlushEnCours = false;
+async function _flushCmdQueue() {
+  if (!APPS_SCRIPT_URL || !navigator.onLine || _cmdFlushEnCours) return;
+  _cmdQueueRepair();
+  const q = _cmdQueueRead();
+  if (!q.length) return;
+  _cmdFlushEnCours = true;
+  try {
+  const restants = [];
+  for (const job of q) {
+    let r = null;
+    try { r = await apiCall({ action: 'addCommande', commande: job.commande, uid: job.uid }); }
+    catch(e) { r = null; }
+    if (r && r.ok) {
+      const cmd = commandes.find(c => String(c.id) === String(job.id));
+      if (cmd && String(cmd._syncPending || '') === String(job.uid)) delete cmd._syncPending;
+    } else {
+      restants.push(job);
+    }
+  }
+  _cmdQueueWrite(restants);
+  try { saveData(); } catch(_) {}
+  const n = q.length - restants.length;
+  if (n > 0) {
+    try { showToast(n + ' commande(s) enregistrée(s) dans le Sheet', 'success'); } catch(_) {}
+    try { renderCommandes(); } catch(_) {}
+    try { updateCmdBadge();  } catch(_) {}
+  }
+  _updateCmdPendingBadge();
+  } finally { _cmdFlushEnCours = false; }
+}
+
+// Signal visible, comme le badge des ventes hors ligne : l'opérateur doit savoir
+// que sa saisie n'est pas encore partie, sinon il la croit enregistrée partout.
+function _updateCmdPendingBadge() {
+  const badge = document.getElementById('cmdPendingBadge');
+  if (!badge) return;
+  const n = _cmdQueueCount();
+  const cnt = document.getElementById('cmdPendingCount');
+  if (cnt) cnt.textContent = n;
+  badge.style.display = n > 0 ? 'inline-block' : 'none';
+}
+
+async function syncCommandeToSheets(cmd) {
+  if (!APPS_SCRIPT_URL) return;
+  // Exclure les photos base64 du payload GAS
+  const payload = _cmdSheetPayload(cmd);
   // L'uid voyage avec la commande : un rejeu (file hors ligne, réponse perdue)
   // ne doit pas créer une deuxième commande, avec son deuxième dossier de
   // production et son deuxième acompte à réclamer.
   const uid = cmd.uid || (cmd.uid = _opUid('cmd'));
+  // Marqueur « jamais confirmée » + mise en file AVANT l'appel : si le poste
+  // perd le réseau, se recharge ou se ferme pendant la requête, la commande est
+  // déjà inscrite pour reprise. Rien ne dépend plus du retour de cet appel-ci.
+  cmd._syncPending = uid;
+  _cmdQueuePush({ id: cmd.id, uid, commande: payload, ts: Date.now() });
   try { saveData(); } catch(_) {}
-  const r = await apiCall({ action: 'addCommande', commande: payload, uid });
-  if (!r || !r.ok) {
-    console.warn('Sync commande échouée:', r?.error || 'Connexion impossible');
-    showToast('Commande enregistrée localement — sync GAS échouée', 'warning');
+  _updateCmdPendingBadge();
+  let r = null;
+  if (navigator.onLine) {
+    try { r = await apiCall({ action: 'addCommande', commande: payload, uid }); }
+    catch(e) { r = null; }
   }
+  if (r && r.ok) {
+    _cmdSyncConfirme(cmd, uid);
+  } else {
+    // Une réponse illisible (page HTML 404 de /macros/echo, quota, réseau
+    // faible) n'est plus comptée comme un succès : la commande reste en file.
+    console.warn('Commande non confirmée par le Sheet — mise en file de reprise :',
+                 (r && r.error) || 'réponse illisible ou connexion impossible');
+    try { showToast('Commande en attente d\'envoi — reprise automatique', 'warning'); } catch(_) {}
+  }
+  _updateCmdPendingBadge();
   // Uploader les photos sur Drive (en arrière-plan) → pièces jointes partagées,
   // visibles par TOUS les opérateurs sur tous les postes (pas seulement en local).
   if (cmd.photos && cmd.photos.length) _uploadCommandeAttachments(cmd.id, [...cmd.photos]);
@@ -11367,6 +11514,7 @@ function _startNotifPolling() {
     _flushTlPhotoQueue();
     _flushCmdPhotoQueue(); // reprise montée Drive des PJ commande insérées hors ligne
     _flushCmdAttQueue();   // reprise persistance PJ commande → visibles par tous les postes
+    _flushCmdQueue();      // reprise écriture commande : sinon elle n'existe que sur le poste qui l'a saisie
     _flushBatQueue();      // reprise sync BAT (metadata)
     _flushBatFilesQueue(); // reprise montée Drive des fichiers Simulation/BAT en attente
     if (document.hidden) return; // le reste (rendu, notifs) ne sert à rien onglet caché

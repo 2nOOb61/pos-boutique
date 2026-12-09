@@ -1415,6 +1415,7 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
       <button class="btn-logout btn-sync-desktop su-only" onclick="openScriptSettings()" title="Configurer Apps Script" aria-label="Configurer Google Sheets" style="border-color:rgba(26,74,58,0.3);color:var(--accent)">Google Sheets</button>
       <button class="btn-logout btn-sync-desktop su-only" onclick="openAirtableSettings()" title="Configurer Airtable" id="btnAirtable" style="border-color:rgba(232,131,74,0.4);color:var(--accent2)">Airtable</button>
       <span id="pendingBadge" title="Ventes en attente de sync" role="button" tabindex="0" aria-live="polite" style="display:none;background:var(--red);color:#fff;border-radius:20px;padding:3px 10px;font-size:12px;font-weight:700;cursor:pointer" onclick="syncPendingOfflineSales()" onkeydown="if(event.key==='Enter')syncPendingOfflineSales()"><span id="pendingCount">0</span> en attente</span>
+      <span id="cmdPendingBadge" title="Commandes dont l'enregistrement dans Google Sheets n'est pas confirmé — cliquer pour réessayer" role="button" tabindex="0" aria-live="polite" style="display:none;background:var(--accent2);color:#fff;border-radius:20px;padding:3px 10px;font-size:12px;font-weight:700;cursor:pointer" onclick="_flushCmdQueue()" onkeydown="if(event.key==='Enter')_flushCmdQueue()"><span id="cmdPendingCount">0</span> commande(s) à envoyer</span>
       <!-- Cloche notifications -->
       <div class="notif-bell-wrap">
         <button class="notif-bell-btn" id="notifBellBtn" onclick="toggleNotifPanel()" title="Notifications d'avancement">
@@ -4376,7 +4377,7 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
 
 <div id="toast-container"></div>
 
-<script src="./app.js?v=20261208-sessions"></script>
+<script src="./app.js?v=20261209-commande-file-ecriture"></script>
 
 <!-- Apps Script code: voir Code.gs -->
 
