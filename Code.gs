@@ -472,6 +472,7 @@ function doPost(e) {
     else if (action === 'addCommande')       result = handleAddCommande(data);
     else if (action === 'updateCommande')    result = handleUpdateCommande(data);
     else if (action === 'getCommandes')      result = handleGetCommandes(data);
+    else if (action === 'getCommandesIndex') result = handleGetCommandesIndex(data);
     else if (action === 'addEncaissement')   result = handleAddEncaissement(data);
     else if (action === 'getEncaissements')  result = handleGetEncaissements(data);
     else if (action === 'remettreFonds')     result = handleRemettreFonds(data);
@@ -648,6 +649,7 @@ function doGet(e) {
     if (action === 'getUsers')        return jsonResp(handleGetUsers());
     if (action === 'getReservations') return jsonResp(handleGetReservations());
     if (action === 'getCommandes')    return jsonResp(handleGetCommandes(e.parameter));
+    if (action === 'getCommandesIndex') return jsonResp(handleGetCommandesIndex(e.parameter));
     if (action === 'getEncaissements') return jsonResp(handleGetEncaissements(e.parameter));
     if (action === 'getDepenses')     return jsonResp(handleGetDepenses(e.parameter));
     if (action === 'getCoursesLibres') return jsonResp(handleGetCoursesLibres(e.parameter));
@@ -2918,12 +2920,22 @@ function handleGetCommandes(data) {
   const seq = {};
   order.forEach((id, idx) => { seq[id] = idx + 1; });
 
-  // 2) Ordre canonique : plus récent en tête. Pagination optionnelle — sans `limit`,
-  // tout est renvoyé (rétro-compatible avec l'ancien frontend).
-  const canon   = order.slice().reverse();
-  const offset  = Math.max(0, Number(data && data.offset) || 0);
-  const limit   = Number(data && data.limit) || 0;
-  const pageIds = limit > 0 ? canon.slice(offset, offset + limit) : canon;
+  // 2) Soit une LISTE D'IDS précise — synchronisation incrémentale : grâce à
+  // l'index (handleGetCommandesIndex) le client sait les SEULES lignes qui ont
+  // bougé depuis son dernier chargement, et ne redemande que celles-là — soit
+  // l'ordre canonique paginé (plus récent en tête ; sans `limit`, tout est
+  // renvoyé, rétro-compatible avec l'ancien frontend).
+  const canon = order.slice().reverse();
+  let pageIds;
+  if (data && data.ids) {
+    const vus = {};
+    pageIds = String(data.ids).split(',').map(x => String(x).trim())
+      .filter(id => id && rowsById[id] && !vus[id] && (vus[id] = true));
+  } else {
+    const offset = Math.max(0, Number(data && data.offset) || 0);
+    const limit  = Number(data && data.limit) || 0;
+    pageIds = limit > 0 ? canon.slice(offset, offset + limit) : canon;
+  }
   if (!pageIds.length) return { ok:true, commandes:[], total:total };
 
   // 3) Lecture bornée aux lignes de la page. Elles sont presque toujours contiguës
@@ -2979,7 +2991,14 @@ function _commandeFromRows_(id, rws, seq) {
     finaliseParUser:  String(r[27]||''),   // col 28 = qui a finalisé (username)
     finaliseParLabel: String(r[28]||''),   // col 29 = qui a finalisé (libellé)
     photos: [],
-    seq: seq
+    seq: seq,
+    // Empreinte de la ou des lignes de cette commande — MÊME calcul que
+    // handleGetCommandesIndex. Le client la garde avec la commande : au
+    // rafraîchissement suivant, l'index suffit à savoir qu'elle n'a pas changé,
+    // et elle n'est plus retransférée. Vaut aussi pour le chargement par pages,
+    // sinon le premier chargement d'un poste ne poserait aucune empreinte et
+    // tout serait redemandé à chaque fois.
+    sig: _rowsSig_(rws)
   };
   // Articles depuis la colonne Articles (format "nom×qty@prix" séparé par |)
   for (let i = 0; i < rws.length; i++) {
@@ -2998,6 +3017,67 @@ function _commandeFromRows_(id, rws, seq) {
     break;
   }
   return c;
+}
+
+// INDEX DES COMMANDES — UNE lecture, ~25 Ko, au lieu de 1,7 Mo en douze appels.
+// Le poste garde les 1100 commandes dans son cache local ; d'un rafraîchissement à
+// l'autre, ce qui change c'est une poignée de lignes. L'index donne pour chaque
+// commande son id et une EMPREINTE de sa ligne : le client ne redemande ensuite que
+// les lignes dont l'empreinte a bougé (action=getCommandes&ids=…). Deux appels là
+// où il en fallait douze — c'est la chaîne de douze qui cassait (une page en
+// échec, « Invocations simultanées trop nombreuses » ou page HTML de /macros/echo,
+// et tout ce qui suivait manquait à l'écran).
+// L'ordre de l'index = ordre de la feuille = numérotation stable CMD-NNN (seq).
+function _cellSig_(v) {
+  if (v === '' || v === null || v === undefined) return '';
+  if (Object.prototype.toString.call(v) === '[object Date]') {
+    return isNaN(v.getTime()) ? '' : String(v.getTime());
+  }
+  return String(v);
+}
+
+// djb2 en base 36, suffixé de la longueur : deux lignes différentes qui donneraient
+// le même hash devraient aussi avoir exactement la même longueur.
+function _hash32_(s) {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) & 0x7fffffff;
+  return h.toString(36) + '-' + s.length.toString(36);
+}
+
+// Empreinte des lignes d'une commande (plusieurs si l'id est en doublon), dans
+// l'ordre de la feuille — l'index et la lecture complète doivent tomber sur la
+// même valeur, sinon la commande serait redemandée à chaque passage.
+function _rowsSig_(rws) {
+  let brut = '';
+  for (let i = 0; i < rws.length; i++) {
+    const r = rws[i] || [];
+    for (let c = 0; c < r.length; c++) brut += _cellSig_(r[c]) + '\u0001';
+  }
+  return _hash32_(brut);
+}
+
+function handleGetCommandesIndex(data) {
+  const sh = getSS().getSheetByName(SHEET_COMMANDES);
+  if (!sh) return { ok:true, index:[], total:0 };
+  const lastRow = sh.getLastRow(), lastCol = sh.getLastColumn();
+  if (lastRow < 2 || lastCol < 3) return { ok:true, index:[], total:0 };
+  // Ancien format (colonne 3 = Fournisseur) — même garde que handleGetCommandes
+  if (String(sh.getRange(1, 3).getValue() || '').toLowerCase() === 'fournisseur') {
+    return { ok:true, index:[], total:0 };
+  }
+  const nCols = Math.min(lastCol, 30);   // col 30 = PersoItems, la dernière lue
+  const rows = sh.getRange(2, 1, lastRow - 1, nCols).getValues();
+  const pos = {}, out = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (!rows[i][0]) continue;
+    const id = String(rows[i][0]);
+    // Un id en doublon (collision inter-postes) : les deux lignes comptent dans
+    // l'empreinte, comme les deux lignes comptent dans _commandeFromRows_.
+    if (pos[id] === undefined) { pos[id] = out.length; out.push([id, [rows[i]]]); }
+    else out[pos[id]][1].push(rows[i]);
+  }
+  for (let k = 0; k < out.length; k++) out[k][1] = _rowsSig_(out[k][1]);
+  return { ok:true, index: out, total: out.length };
 }
 
 // Détecte les cellules en erreur (#ERROR!, #REF!…) de la feuille Commandes + leur formule

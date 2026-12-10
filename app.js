@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '255 · 2026-12-09';
+const APP_VERSION = '256 · 2026-12-10';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -5345,12 +5345,13 @@ async function apiCall(payload) {
   if (!APPS_SCRIPT_URL) return null;
 
   // ── LECTURES & LOGIN : requête GET avec params individuels ─
-  const getActions = ['getProducts', 'getSales', 'ping', 'initSheets', 'login', 'getUsers', 'getReservations', 'getCommandes', 'getEncaissements', 'getDepenses', 'getCoursesLibres', 'getLivraisonsEtats', 'getLivraisonsJournal', 'getBats', 'getFinition', 'getArretsCaisse', 'getJournal', 'getDossiers', 'getTaches', 'getDashboard', 'getControlPatron', 'getComments', 'getNotifs', 'getModifs', 'getShopConfig', 'getRythme', 'getDriveFolderUrl', 'getSharedFiles', 'getMachineSessions', 'getMatieres', 'getMouvementsMatieres'];
+  const getActions = ['getProducts', 'getSales', 'ping', 'initSheets', 'login', 'getUsers', 'getReservations', 'getCommandes', 'getCommandesIndex', 'getEncaissements', 'getDepenses', 'getCoursesLibres', 'getLivraisonsEtats', 'getLivraisonsJournal', 'getBats', 'getFinition', 'getArretsCaisse', 'getJournal', 'getDossiers', 'getTaches', 'getDashboard', 'getControlPatron', 'getComments', 'getNotifs', 'getModifs', 'getShopConfig', 'getRythme', 'getDriveFolderUrl', 'getSharedFiles', 'getMachineSessions', 'getMatieres', 'getMouvementsMatieres'];
   if (getActions.includes(payload.action)) {
     const buildUrl = () => {
       let url = APPS_SCRIPT_URL + '?action=' + payload.action;
       if (payload.limit)        url += '&limit='  + encodeURIComponent(payload.limit);
       if (payload.offset != null) url += '&offset=' + encodeURIComponent(payload.offset);
+      if (payload.ids)          url += '&ids='    + encodeURIComponent(payload.ids);
       if (payload.username)  url += '&username='  + encodeURIComponent(payload.username);
       if (payload.password)  url += '&password='  + encodeURIComponent(payload.password);
       if (payload.statut)    url += '&statut='    + encodeURIComponent(payload.statut);
@@ -7748,6 +7749,7 @@ function saveCommande() {
 // ============================================================
 // COMMANDES — PAGE / AFFICHAGE
 // ============================================================
+let _cmdForceNext = false;   // « Actualiser » : court-circuite la fenêtre de 20 s
 async function _autoRefreshCommandes() {
   if (!APPS_SCRIPT_URL) { renderCommandes(); return; }
   const now = Date.now();
@@ -7759,7 +7761,8 @@ async function _autoRefreshCommandes() {
   // apparaissent en quelques secondes au lieu d'attendre les douze pages. On ne
   // redessine pas à chaque tranche — le reste arrive sous les doigts de l'opérateur,
   // le rendu final de `finally` s'en charge.
-  try { await loadCommandesFromScript(i => { if (i === 0) { renderCommandes(); updateCmdBadge(); } });
+  try { await loadCommandesFromScript(i => { if (i === 0) { renderCommandes(); updateCmdBadge(); } },
+                                      { force: _cmdForceNext });
         await loadModifsFromScript(); }
   catch(e) { showToast(' Erreur chargement commandes', 'error'); }
   finally {
@@ -7772,7 +7775,8 @@ async function _autoRefreshCommandes() {
 async function manualRefreshCommandes() {
   if (!APPS_SCRIPT_URL) { showToast(' URL Apps Script non configurée', 'error'); return; }
   _lastCmdRefresh = 0;
-  await _autoRefreshCommandes();
+  _cmdForceNext = true;
+  try { await _autoRefreshCommandes(); } finally { _cmdForceNext = false; }
   showToast(' Commandes actualisées');
 }
 
@@ -8043,8 +8047,23 @@ function _buildCommandeRows() {
   // quoi que ce soit. Les montants sont identiques (même repli sur l'acompte, même
   // normalisation de `refId`), c'est le même calcul fait une fois pour toutes.
   const _enc = _payIndex();
+  // MÊME RAISON pour les tâches et les dossiers. `taches.filter(...)` et
+  // `dossiers.find(...)` étaient refaits POUR CHAQUE commande : deux balayages
+  // complets par ligne, et renderCmdCockpit construisait les lignes deux fois par
+  // rendu. À mille commandes et quelques milliers de tâches, cela faisait des
+  // dizaines de millions de comparaisons avant le premier pixel — la page
+  // Commandes mettait des secondes à s'afficher même avec les données déjà là.
+  const _tachesParDossier = new Map();
+  (Array.isArray(taches) ? taches : []).forEach(t => {
+    if (!t || !t.dossierId) return;
+    const k = String(t.dossierId);
+    const l = _tachesParDossier.get(k);
+    if (l) l.push(t); else _tachesParDossier.set(k, [t]);
+  });
+  const _dossiersParId = new Map((Array.isArray(dossiers) ? dossiers : []).map(d => [String(d.id), d]));
   return (Array.isArray(commandes) ? commandes : []).map(c => {
     const dcmd = parseSaleDate(c.date);
+    const _livEtatCmd = _livStatut('commande', c.id);
     const ymd  = _toIsoDate(c.dateLivraison || '');
     const days = ymd ? _daysUntil(ymd) : null;
     const total   = Number(c.total) || 0;
@@ -8057,11 +8076,12 @@ function _buildCommandeRows() {
     // d'ATELIER : il ne doit plus crier « Livraison urgente » (cf. _cmdAlertCards),
     // et la ligne le dit (pastille « Produite ») + le filtre PRODUITE les regroupe.
     let prodPct = null;
-    const prodClos = !!c.dossierId && _dossierClosed(_dossierParId(c.dossierId));
+    const _dos = c.dossierId ? (_dossiersParId.get(String(c.dossierId)) || null) : null;
+    const prodClos = !!c.dossierId && _dossierClosed(_dos);
     if (c.dossierId) {
-      const dt = (Array.isArray(taches) ? taches : []).filter(t => t.dossierId === c.dossierId);
+      const dt = _tachesParDossier.get(String(c.dossierId)) || [];
       if (dt.length) {
-        prodPct = _dossierPct(dt, (Array.isArray(dossiers) ? dossiers : []).find(x => x.id === c.dossierId));
+        prodPct = _dossierPct(dt, _dos);
       } else if (prodClos) {
         prodPct = 100; // clôture administrative sans aucune tâche : 0 tâche ≠ 0 %
       }
@@ -8092,8 +8112,8 @@ function _buildCommandeRows() {
       // du règlement : une commande remise mais non soldée reste une créance
       // (elle demeure dans « En cours » et « Impayés ») mais n'est plus en
       // RETARD d'échéance — le client a reçu. Même règle que la page Livraisons.
-      livStatut: _livStatut('commande', c.id),
-      remisClient: _livStatut('commande', c.id) === 'LIVREE',
+      livStatut: _livEtatCmd,
+      remisClient: _livEtatCmd === 'LIVREE',
       dossierId: c.dossierId || '',
     };
   });
@@ -8163,13 +8183,15 @@ function renderCmdCockpit() {
       ${_cmdRecouvCards(all)}
       <div id="cmdCockpitBody"></div>
     </div>`;
-  _cmdRenderBody();
+  _cmdRenderBody(all);   // les lignes sont déjà construites : ne pas les refaire
 }
 
-function _cmdRenderBody() {
+// `rows` = lignes déjà construites par l'appelant (rendu complet). Sans argument
+// — changement de filtre, de tri, « afficher plus » — elles sont reconstruites.
+function _cmdRenderBody(rows) {
   const body = document.getElementById('cmdCockpitBody');
   if (!body) return;
-  const filtered = _cmdSortRows(_cmdFilterRows(_buildCommandeRows()));
+  const filtered = _cmdSortRows(_cmdFilterRows(Array.isArray(rows) ? rows : _buildCommandeRows()));
   const page = filtered.slice(0, _cmdLimit);
   const totalSum = filtered.reduce((s,r)=>s+r.total,0);
   const restSum  = filtered.reduce((s,r)=>s+r.restant,0);
@@ -10086,6 +10108,11 @@ function _mergeCommandesBatch(batch) {
     if (_localDrive.length) _enqueueCmdAttJob(c.id, mergedAtts);
     byId.set(String(c.id), {
       ...c,
+      // Empreinte de la ligne telle que le serveur l'a calculée — elle évite de
+      // retransférer la commande tant que sa ligne ne bouge pas (cf.
+      // _syncCommandesParIndex). `sig` n'est pas conservé en double.
+      sig: undefined,
+      _sig: c.sig || c._sig || local?._sig || '',
       // Réinjecter photos et dossierId locaux (GAS ne les stocke pas)
       photos:      (local?.photos?.length      ? local.photos      : c.photos)      || [],
       attachments: mergedAtts,
@@ -10104,33 +10131,147 @@ function _mergeCommandesBatch(batch) {
   return batch.length;
 }
 
-// `onPage(indexDeLaTranche)` est appelé après CHAQUE tranche fusionnée : l'appelant
-// peut redessiner dès la première (la plus récente : les commandes du jour y sont)
-// sans attendre la fin du chargement complet.
-async function loadCommandesFromScript(onPage) {
-  if (!APPS_SCRIPT_URL) return;
-  // Chargement EN TRANCHES : la réponse complète (~450 Ko) timeout sur réseau
-  // faible → l'URL /macros/echo à usage unique renvoyait 404/HTML. On récupère
-  // par pages de PAGE commandes (réponses ~90 Ko, fiables), de la plus récente à
-  // la plus ancienne, et chaque page est fusionnée dès son arrivée.
+// SYNCHRONISATION INCRÉMENTALE. Les douze appels du chargement par tranches
+// partaient à CHAQUE ouverture de Commandes, Calendrier, Livraisons, Finances,
+// Suivi BAT et Stats, et huit chargeurs démarrent de front à l'ouverture de
+// session : le script répondait alors « Invocations simultanées trop nombreuses :
+// Feuilles de calcul » (reproduit sur la production), ou la page HTML de
+// /macros/echo à usage unique. Une seule page en échec cassait la chaîne —
+// `break` — et TOUT ce qui suivait manquait à l'écran : d'où « les commandes
+// déjà saisies ont disparu, les autres ne s'affichent pas ». Et 1,7 Mo transférés
+// en douze allers-retours de 6 s, c'est la minute d'attente avant l'affichage.
+//
+// Le poste garde déjà les 1100 commandes en local ; d'un rafraîchissement à
+// l'autre ce qui change, c'est une poignée de lignes. L'index du serveur
+// (getCommandesIndex, UNE lecture, ~25 Ko) donne pour chaque commande une
+// empreinte de sa ligne : on ne redemande que celles qui ont bougé. Deux appels
+// au lieu de douze, et plus de chaîne de douze à casser.
+//
+// `_sig` = l'empreinte de la ligne telle que le serveur l'a rendue, persistée
+// avec la commande. Absente (cache d'avant cette version, ou chargement par
+// tranches) → la commande est simplement redemandée une fois.
+async function _syncCommandesParIndex(index, onPage) {
+  const parId = new Map((Array.isArray(commandes) ? commandes : []).map(c => [String(c.id), c]));
+  const aDemander = [];
+  // L'ordre de l'index est celui de la feuille = ordre de création : la position
+  // donne le numéro de séquence stable (CMD-NNN). On le réapplique à TOUTES les
+  // commandes connues — une ligne supprimée décale les suivantes, et la référence
+  // doit rester la même sur tous les postes.
+  for (let i = 0; i < index.length; i++) {
+    const e = index[i];
+    const id = String((e && e[0]) || '');
+    if (!id) continue;
+    const sig = String((e && e[1]) || '');
+    const local = parId.get(id);
+    if (local && local._sig && local._sig === sig) { local.seq = i + 1; continue; }
+    aDemander.push([id, sig]);
+  }
+  if (!aDemander.length) {
+    if (typeof onPage === 'function') { try { onPage(0); } catch(e) {} }
+    return { complet: true, recu: 0 };
+  }
+  // Premier chargement du poste (ou cache vidé) : tout est à rapatrier. Les pages
+  // limit/offset sont alors plus économes qu'une suite de listes d'ids — une URL
+  // courte pour cent commandes. Les ids servent au delta du quotidien : quelques
+  // lignes, un seul appel.
+  if (aDemander.length >= 500) return { complet: false, recu: 0, tropGros: true };
+  // Les plus récentes d'abord (l'index va du plus ancien au plus récent) : si un
+  // lot échoue, ce sont les commandes du jour qui sont déjà à l'écran.
+  aDemander.reverse();
+  const LOT = 100;                      // ~100 ids = ~1,5 Ko d'URL
+  let complet = true, recu = 0, tranche = 0;
+  for (let i = 0; i < aDemander.length; i += LOT) {
+    const lot = aDemander.slice(i, i + LOT);
+    const rp = await apiCall({ action: 'getCommandes', ids: lot.map(x => x[0]).join(',') });
+    if (!rp || !rp.ok || !Array.isArray(rp.commandes)) {
+      // Lot perdu : on ne pose pas son empreinte, donc la reprise de 30 s le
+      // redemandera. Les autres lots continuent — jamais de `break`.
+      complet = false;
+      continue;
+    }
+    const sigParId = new Map(lot);
+    rp.commandes.forEach(c => { if (c && !c.sig) c.sig = sigParId.get(String(c.id)) || ''; });
+    recu += rp.commandes.length;
+    _mergeCommandesBatch(rp.commandes);
+    if (typeof onPage === 'function') { try { onPage(tranche); } catch(e) {} }
+    tranche++;
+  }
+  return { complet: complet, recu: recu };
+}
+
+// Repli : chargement par pages, pour un serveur qui n'a pas encore l'index.
+// Une page en échec ne fait plus abandonner les suivantes.
+async function _loadCommandesParTranches(onPage) {
   const PAGE = 100;
-  let offset = 0, recu = 0, gotResponse = false;
+  let offset = 0, gotResponse = false, total = null, echecs = 0, trous = 0, tranche = 0;
   for (let guard = 0; guard < 500; guard++) { // garde-fou anti-boucle infinie
     const rp = await apiCall({ action: 'getCommandes', limit: PAGE, offset });
-    if (!rp || !rp.ok || !Array.isArray(rp.commandes)) break;
+    if (!rp || !rp.ok || !Array.isArray(rp.commandes)) {
+      echecs++;
+      if (echecs >= 3) break;                    // serveur injoignable : on garde le local
+      await new Promise(r => setTimeout(r, 900));
+      if (total == null) continue;               // 1re page jamais reçue : même offset
+      trous++; offset += PAGE;                   // page perdue : on prend la suivante
+      if (offset >= total) break;
+      continue;
+    }
+    echecs = 0;
     gotResponse = true;
-    recu += rp.commandes.length;
-    // Le doublon éventuel (commande ajoutée pendant la pagination → offset décalé)
-    // est absorbé par la fusion : elle indexe par id.
-    _mergeCommandesBatch(rp.commandes);
-    if (typeof onPage === 'function') { try { onPage(guard); } catch(e) {} }
+    if (typeof rp.total === 'number') total = rp.total;
+    _mergeCommandesBatch(rp.commandes);          // la fusion indexe par id : doublons absorbés
+    if (typeof onPage === 'function') { try { onPage(tranche); } catch(e) {} }
+    tranche++;
     if (rp.commandes.length < PAGE) break;                       // dernière page
-    if (typeof rp.total === 'number' && recu >= rp.total) break;
     offset += PAGE;
+    if (total != null && offset >= total) break;
   }
-  // Échec réseau total (aucune page reçue) → garder le cache local intact
-  if (!gotResponse) return;
-  saveData();
+  return { gotResponse: gotResponse, complet: gotResponse && !trous };
+}
+
+// Un seul chargement en vol, partagé par tous les appelants, et pas de relecture
+// avant 20 s : les huit chargeurs parallèles de l'ouverture de session et chaque
+// changement de page ne relancent plus la série d'appels (c'est cette rafale qui
+// provoquait le refus « Invocations simultanées trop nombreuses »).
+// `onPage(indexDeLaTranche)` est appelé après CHAQUE tranche fusionnée : l'appelant
+// redessine dès la première, sans attendre la fin.
+let _cmdLoadInflight = null;
+let _cmdLoadedAt     = 0;
+let _cmdIndexAbsent  = false;   // serveur sans getCommandesIndex : ne pas réessayer
+
+async function loadCommandesFromScript(onPage, opts) {
+  if (!APPS_SCRIPT_URL) return;
+  const force = !!(opts && opts.force);
+  if (_cmdLoadInflight) return _cmdLoadInflight;
+  if (!force && _cmdLoadedAt && Date.now() - _cmdLoadedAt < 20000) return;
+  _cmdLoadInflight = (async () => {
+    let complet = false, fait = false;
+    if (!_cmdIndexAbsent) {
+      const idx = await apiCall({ action: 'getCommandesIndex' });
+      if (idx && idx.ok && Array.isArray(idx.index)) {
+        const r = await _syncCommandesParIndex(idx.index, onPage);
+        if (r.tropGros) {
+          const t = await _loadCommandesParTranches(onPage);
+          if (!t.gotResponse) return;   // échec total → cache local intact
+          complet = t.complet;
+        } else {
+          complet = r.complet;
+        }
+        fait = true;
+      } else if (idx && idx.ok === false && /inconnue/i.test(String(idx.error || ''))) {
+        _cmdIndexAbsent = true;   // déploiement serveur antérieur à l'index
+      }
+    }
+    if (!fait) {
+      const r = await _loadCommandesParTranches(onPage);
+      if (!r.gotResponse) return;   // échec total → cache local intact, rien à écrire
+      complet = r.complet;
+    }
+    // Chargement troué : ne pas le figer 20 s, la reprise doit pouvoir compléter.
+    _cmdLoadedAt = complet ? Date.now() : 0;
+    saveData();
+  })();
+  try { return await _cmdLoadInflight; }
+  finally { _cmdLoadInflight = null; }
 }
 
 // ============================================================
