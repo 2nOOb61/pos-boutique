@@ -5,6 +5,22 @@
 
 const SHEET_ID = '1Lsf_OhhuKYlSE3S_OpJwzUEy78LBdFDj_1dmYuT70eo'; // ← votre ID existant
 
+// ── REPÈRE DE VERSION DU SERVEUR ──────────────────────────────────
+// À INCRÉMENTER à chaque modification de ce fichier destinée à un déploiement,
+// au même titre que les trois marqueurs du client (APP_VERSION dans app.js,
+// CACHE_NAME dans sw.js, app.js?v= dans index.html).
+//
+// Pourquoi : `clasp push` téléverse le code, mais seul `clasp deploy` le met en
+// service, et la propagation prend une à deux minutes. Sans ce repère, rien ne
+// distingue de l'extérieur l'ancien déploiement du nouveau — le 11 décembre
+// 2026, une vérification a conclu « en ligne » sur un déploiement qui n'était
+// pas encore le bon, faute de pouvoir l'observer. Un numéro rend chaque mise en
+// service vérifiable en un seul appel à `?action=ping`.
+//
+// La partie après le point médian décrit le dernier changement : elle sert à
+// l'humain qui lit la réponse, le numéro seul sert à la comparaison.
+const SERVER_VERSION = '1 · 2026-12-11 · date de saisie préservée';
+
 // Feuilles existantes POS
 const SHEET_PRODUCTS     = 'Produits';
 const SHEET_SALES        = 'Ventes';
@@ -642,7 +658,7 @@ function doGet(e) {
     // Qui parle ? (le jeton arrive en &tk=)
     const gate = _authGate_(action, e.parameter.tk);
     if (!gate.ok) return jsonResp(gate);
-    if (action === 'ping')            return jsonResp({ ok:true, message:'FOREVER MG POS actif ' });
+    if (action === 'ping')            return jsonResp({ ok:true, message:'FOREVER MG POS actif ', version: SERVER_VERSION, ts: Date.now() });
     if (action === 'login')           return jsonResp(handleLogin({ username:e.parameter.username||'', password:e.parameter.password||'' }));
     if (action === 'logout')          return jsonResp(handleLogout(e.parameter));
     if (action === 'getProducts')     return jsonResp(handleGetProducts());
