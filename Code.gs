@@ -19,7 +19,7 @@ const SHEET_ID = '1Lsf_OhhuKYlSE3S_OpJwzUEy78LBdFDj_1dmYuT70eo'; // ← votre ID
 //
 // La partie après le point médian décrit le dernier changement : elle sert à
 // l'humain qui lit la réponse, le numéro seul sert à la comparaison.
-const SERVER_VERSION = '1 · 2026-12-11 · date de saisie préservée';
+const SERVER_VERSION = '2 · 2026-12-11 · redressement des dates de saisie';
 
 // Feuilles existantes POS
 const SHEET_PRODUCTS     = 'Produits';
@@ -515,6 +515,7 @@ function doPost(e) {
     else if (action === 'getDossiers')       result = handleGetDossiers(data);
     else if (action === 'getDossiersIndex')  result = handleGetDossiersIndex();
     else if (action === 'saveDossier')       result = handleSaveDossier(data);
+    else if (action === 'corrigerDatesSaisie') result = handleCorrigerDatesSaisie(data);
     else if (action === 'updateDossier')     result = handleUpdateDossier(data);
     else if (action === 'cloturerDossier')   result = handleCloturerDossier(data);
     else if (action === 'annulerDossier')    result = handleAnnulerDossier(data);
@@ -3339,6 +3340,85 @@ function _dateSaisie_(brut, now, tz) {
     }
   }
   return Utilities.formatDate(now, tz, 'dd/MM/yyyy HH:mm');
+}
+
+// ── REDRESSEMENT DES DATES DE SAISIE ───────────────────────────────
+// Avant `_dateSaisie_`, le serveur horodatait chaque ligne à l'instant de son
+// ÉCRITURE. Une commande remontée par la file de reprise arrivait donc datée du
+// jour de son retour. Le 11 décembre 2026, six commandes se sont retrouvées
+// datées de ce jour alors qu'elles avaient été saisies du 20 octobre au
+// 9 décembre : 30 016 700 Ar portés sur la mauvaise journée.
+//
+// La vérité vient du NUMÉRO DE DOSSIER, « CMD-AAMMJJ-HHMMSS », fabriqué à la
+// création du dossier, donc au moment de la saisie, et jamais réécrit depuis.
+// L'action ne corrige donc pas une liste figée : elle recalcule l'écart, ce qui
+// la rend juste par construction et réutilisable si le cas se représentait.
+//
+// Trois garde-fous, parce qu'elle écrit dans la comptabilité de la boutique :
+//   1. elle ne recule QUE dans le temps. Une commande remontée est forcément
+//      plus ancienne que son écriture ; avancer une date signalerait autre
+//      chose, et on s'abstient plutôt que de deviner ;
+//   2. elle n'agit que si le JOUR diffère, pas pour quelques minutes d'écart ;
+//   3. elle ne fait RIEN sans `appliquer:true`. Par défaut elle rend le plan,
+//      ce qui permet de le lire avant de l'exécuter.
+// Elle est idempotente : une fois la date juste, l'écart disparaît et le second
+// passage ne trouve plus rien. Chaque correction est journalisée.
+function handleCorrigerDatesSaisie(data) {
+  const appliquer = !!(data && data.appliquer === true);
+  const MAX = 200;
+  return _lockedCall_(function() {
+    const ss  = getSS();
+    const shC = ss.getSheetByName(SHEET_COMMANDES);
+    const shD = ss.getSheetByName(SHEET_DOSSIERS);
+    if (!shC || !shD) return { ok:false, error:'Feuille Commandes ou Dossiers introuvable' };
+
+    // 1) la date de saisie, lue dans le numéro de chaque dossier
+    const vrai = {};
+    const lastD = shD.getLastRow();
+    if (lastD >= 2) {
+      const rowsD = shD.getRange(2, 1, lastD - 1, 11).getValues();
+      for (var i = 0; i < rowsD.length; i++) {
+        const num = String(rowsD[i][1] || '');
+        const src = String(rowsD[i][10] || '');
+        const m = num.match(/^CMD-(\d{2})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/);
+        const c = src.match(/Commande\s*#\s*(\S+)/);
+        if (!m || !c) continue;
+        vrai[c[1]] = new Date(2000 + Number(m[1]), Number(m[2]) - 1, Number(m[3]),
+                              Number(m[4]), Number(m[5]), Number(m[6]));
+      }
+    }
+
+    // 2) les lignes dont la date contredit celle du dossier
+    const lastC = shC.getLastRow();
+    if (lastC < 2) return { ok:true, appliquer:appliquer, corrections:[], total:0 };
+    const rowsC = shC.getRange(2, 1, lastC - 1, 2).getValues();
+    const jour  = function(d) { return d.getFullYear()+'-'+(d.getMonth()+1)+'-'+d.getDate(); };
+    const plan  = [];
+    for (var k = 0; k < rowsC.length && plan.length < MAX; k++) {
+      const id = String(rowsC[k][0] || '');
+      if (!id) continue;
+      const actuelle = rowsC[k][1];
+      const attendue = vrai[id];
+      if (!attendue || !(actuelle instanceof Date) || isNaN(actuelle.getTime())) continue;
+      if (jour(actuelle) === jour(attendue)) continue;        // même journée : rien à faire
+      if (attendue.getTime() >= actuelle.getTime()) continue; // on ne recule que dans le temps
+      plan.push({ ligne: k + 2, id: id,
+                  de:   Utilities.formatDate(actuelle, Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm'),
+                  vers: Utilities.formatDate(attendue, Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm') });
+    }
+
+    if (!appliquer) return { ok:true, appliquer:false, corrections:plan, total:plan.length };
+
+    // 3) écrire une vraie Date, jamais une chaîne : une chaîne « 09/12/2026 »
+    //    serait relue selon la langue du classeur et pourrait donner septembre.
+    for (var j = 0; j < plan.length; j++) {
+      shC.getRange(plan[j].ligne, 2).setValue(vrai[plan[j].id]);
+      _logAction_('DATE_SAISIE_CORRIGEE', (data && data.operateur) || 'maintenance',
+                  plan[j].id + ' : ' + plan[j].de + ' -> ' + plan[j].vers);
+    }
+    SpreadsheetApp.flush();
+    return { ok:true, appliquer:true, corrections:plan, total:plan.length };
+  });
 }
 
 function _addCommande_(data) {
