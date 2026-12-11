@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '260 · 2026-12-11';
+const APP_VERSION = '261 · 2026-12-11';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -9755,6 +9755,70 @@ function _cmdQueueRepair() {
   return ajoutees;
 }
 
+// Les commandes saisies AVANT la file de reprise (976faf9, 9 décembre 2026) dont
+// l'envoi échouait n'étaient retentées par personne : elles sont restées dans le
+// stockage local de leur poste, seules. Mesuré sur la boutique : 225 dossiers sur
+// 1326 (17 %) désignent une commande que la feuille n'a jamais eue, dont 219
+// encore ouverts. Un dossier orphelin s'affiche en Attribution, avec son travail
+// d'atelier, pendant que la page Commandes n'a rien à montrer.
+//
+// `_cmdQueueRepair` ne peut rien pour elles : elle s'appuie sur `_syncPending`,
+// un marqueur qui n'existait pas quand elles ont été saisies. Celle-ci s'appuie
+// sur une preuve extérieure au poste : l'index du serveur énumère TOUTES les
+// lignes de la feuille, sans plafond. Une commande locale dont l'id n'y figure
+// pas n'a jamais été écrite.
+//
+// Pourquoi elle ne peut pas créer de doublon :
+//   - aucun chemin de suppression de commande n'existe, ni au serveur ni au
+//     poste. « Absente de la feuille » ne peut donc pas signifier « supprimée
+//     volontairement » : il n'y a rien à ressusciter contre le gré de l'opérateur ;
+//   - `handleAddCommande` passe par `_opIdem_`, clefé sur l'uid du geste, et
+//     `_addCommande_` rend `{ok:true, dedup:true}` SANS écrire quand l'id est
+//     déjà là. Un envoi de trop ne pose pas de ligne.
+//
+// Un index VIDE n'est jamais une preuve : la feuille au format ancien en renvoie
+// un, et il ferait passer toute la base locale pour non écrite. On s'abstient.
+function _cmdRepairParIndex(index) {
+  if (!Array.isArray(index) || !index.length) return 0;
+  if (!Array.isArray(commandes) || !commandes.length) return 0;
+  const connus     = new Set(index.map(e => String((e && e[0]) || '')).filter(Boolean));
+  if (!connus.size) return 0;
+  const enFileParId = new Set(_cmdQueueRead().map(j => String((j && j.id) || '')));
+  // On reconnait une commande deja en file à son ID, pas à son uid :
+  // `_cmdQueueRepair` l'y met sous son marqueur `_syncPending`, qu'un uid neuf
+  // écraserait — la confirmation ne lèverait alors plus rien et la commande
+  // reviendrait à chaque passage. L'id est la seule identité stable.
+  // Vingt par passage : un poste qui en détient cent ne doit pas déclencher cent
+  // écritures d'affilée sur un Apps Script qui refuse les rafales. Le reste part
+  // aux passages suivants, toutes les 30 s.
+  const MAX = 20;
+  let repris = 0;
+  for (let i = 0; i < commandes.length && repris < MAX; i++) {
+    const c = commandes[i];
+    if (!c || !c.id) continue;
+    if (connus.has(String(c.id))) continue;              // la feuille la détient
+    if (enFileParId.has(String(c.id))) continue;         // déjà en file
+    // Réutiliser l'uid existant, marqueur compris : il est la clef d'idempotence
+    // côté serveur (`_opIdem_`), et en forger un neuf rejouerait le même geste
+    // sous une autre identité.
+    const uid = c.uid || c._syncPending || (c.uid = _opUid('cmd'));
+    c._syncPending = uid;                                // la machinerie normale prend le relais
+    if (!_cmdQueuePush({ id: c.id, uid: uid, commande: _cmdSheetPayload(c), ts: Date.now() })) {
+      _alerteFileNonEcrite('Une commande jamais enregistrée');
+      break;
+    }
+    enFileParId.add(String(c.id));
+    repris++;
+  }
+  if (repris) {
+    try { saveData(); } catch(_) {}
+    console.warn('[Commandes] ' + repris + ' commande(s) jamais \u00e9crite(s) dans la feuille, remise(s) en file');
+    try { showToast(repris + ' commande(s) jamais enregistrée(s) — renvoi en cours', 'warning'); } catch(_) {}
+    _updateCmdPendingBadge();
+  }
+  return repris;
+}
+
 // Rejoue les commandes non confirmées. Appelée au retour de connexion, par le
 // polling 30 s et par la chaîne de reprise de l'ouverture de session.
 // Un seul passage à la fois : le polling (30 s) peut revenir pendant qu'une
@@ -10353,6 +10417,10 @@ async function loadCommandesFromScript(onPage, opts) {
         } else {
           complet = r.complet;
         }
+        // L'index est la liste complète de ce que la feuille détient : ce qui
+        // manque ici n'a jamais été écrit. On répare après la fusion, pour ne
+        // juger que des commandes que le serveur n'a pas rendues.
+        try { _cmdRepairParIndex(idx.index); } catch(e) { console.warn('[Commandes] réparation impossible', e); }
         fait = true;
       } else if (idx && idx.ok === false && /inconnue/i.test(String(idx.error || ''))) {
         _cmdIndexAbsent = true;   // déploiement serveur antérieur à l'index
