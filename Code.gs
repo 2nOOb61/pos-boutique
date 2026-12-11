@@ -3297,6 +3297,34 @@ function handleAddCommande(data) {
                   function() { return _addCommande_(data); });
 }
 
+// La date de SAISIE, pas celle de l'écriture. Une commande remontée par la file
+// de reprise — poste hors ligne, ou commande jamais écrite et renvoyée des jours
+// plus tard — était horodatée à l'instant de son arrivée. Le 11 décembre 2026,
+// sept commandes sont ainsi remontées, dont plusieurs saisies le 9 : elles
+// gonflaient le chiffre du 11 et vidaient celui de leur vraie journée.
+//
+// On ne suit la date du poste que si elle est plausible, car une horloge de
+// poste peut être fausse :
+//   - écrite en ISO 8601, la seule forme que le poste émet (`toISOString`).
+//     Une date « 11/12/2026 » serait lue à l'américaine et donnerait novembre ;
+//   - pas dans le futur de plus d'un jour (poste en avance, fuseau) ;
+//   - pas antérieure au 1er janvier 2020 (horloge jamais réglée).
+// Hors de ces bornes, l'heure du serveur reste la référence : on préfère une
+// date d'écriture à une date fausse.
+function _dateSaisie_(brut, now, tz) {
+  if (typeof brut === 'string' && /^\d{4}-\d{2}-\d{2}([T ]|$)/.test(brut)) {
+    const d = new Date(brut);
+    const MINI = Date.UTC(2020, 0, 1);          // avant : horloge jamais réglée
+    const MAXI = now.getTime() + 86400000;      // après : poste en avance
+    // Comparer des horodatages, jamais getFullYear() : celui-ci lit l'heure
+    // LOCALE du script, et le 31/12/2019 en UTC passerait pour 2020 à Antananarivo.
+    if (d && !isNaN(d.getTime()) && d.getTime() >= MINI && d.getTime() <= MAXI) {
+      return Utilities.formatDate(d, tz, 'dd/MM/yyyy HH:mm');
+    }
+  }
+  return Utilities.formatDate(now, tz, 'dd/MM/yyyy HH:mm');
+}
+
 function _addCommande_(data) {
   const ss = getSS();
   const sh = ss.getSheetByName(SHEET_COMMANDES);
@@ -3308,7 +3336,7 @@ function _addCommande_(data) {
   const now = new Date();
   const tz  = Session.getScriptTimeZone();
   const id  = c.id ? String(c.id) : ('CMD' + now.getTime());
-  const dateStr = Utilities.formatDate(now, tz, 'dd/MM/yyyy HH:mm');
+  const dateStr = _dateSaisie_(c.date, now, tz);
   const items   = Array.isArray(c.items) ? c.items : [];
   // Sérialiser les articles en une seule cellule : "nom×qty@prix|..."
   const articlesStr = items.map(i => `${i.name||'?'}×${i.qty||1}@${i.price||0}`).join('|');
