@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '259 · 2026-12-11';
+const APP_VERSION = '260 · 2026-12-11';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -8183,9 +8183,48 @@ function _cmdFilterRows(rows) {
   let out = rows.filter(r => _cmdBucketMatch(r, _cmdFilter));
   if (_cmdCaissier !== 'TOUS') out = out.filter(r => _sameOp(r.commercial, _cmdCaissier) || _sameOp(r.c.caissier, _cmdCaissier));
   if (_cmdMode !== 'TOUS')     out = out.filter(r => r.mode === _cmdMode);
-  const q = _cmdSearch.trim().toLowerCase();
-  if (q) out = out.filter(r => (r.client + ' ' + r.contact + ' ' + r.produit + ' ' + r.ref).toLowerCase().includes(q));
+  out = _cmdChercher(out, _cmdSearch);
   return out;
+}
+
+// Normalise pour la recherche : minuscules, accents retirés, ponctuation
+// ramenée à des espaces. Un nom malgache saisi sans ses accents doit trouver
+// celui qui en porte, et « M.DUPONT » doit valoir « M DUPONT ».
+function _cmdNorm(s) {
+  return String(s == null ? '' : s)
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+// Civilités : l'opérateur les tape, la fiche ne les porte pas toujours.
+const _CMD_CIVILITES = { mr:1, m:1, mme:1, mlle:1, monsieur:1, madame:1,
+                         mademoiselle:1, dr:1, docteur:1, me:1, maitre:1 };
+
+// LA RECHERCHE EXIGEAIT UNE SOUS-CHAÎNE CONTIGUËE, et c'est ce qui la faisait
+// échouer. Signalé depuis la boutique : « Mr Tahora » ne ramenait rien. Le
+// client est enregistré « Nayer Tahora » — prénom puis nom, sans civilité —
+// donc la chaîne « mr tahora » n'existe nulle part, alors que « tahora » seul
+// trouvait. Et la base porte bien des civilités ailleurs (Mme 66 fois, Mr 27,
+// Mlle 2) : le réflexe de l'opérateur est juste, il marchait pour 27 clients
+// et échouait pour celui-là.
+//
+// Désormais : chaque MOT tapé doit se retrouver, dans n'importe quel ordre.
+// « tahora nayer » trouve autant que « nayer tahora ». Les civilités sont
+// écartées du critère — sauf si on ne tape QUE cela, auquel cas elles
+// redeviennent le critère et ramènent les fiches qui les portent.
+function _cmdChercher(rows, requete) {
+  const q = _cmdNorm(requete);
+  if (!q) return rows;
+  const mots   = q.split(' ').filter(Boolean);
+  const utiles = mots.filter(m => !_CMD_CIVILITES[m]);
+  const cles   = utiles.length ? utiles : mots;
+  return rows.filter(r => {
+    // Normalisé une seule fois par ligne et par rendu.
+    const foin = r._foin || (r._foin =
+      _cmdNorm(r.client + ' ' + r.contact + ' ' + r.produit + ' ' + r.ref + ' ' + (r.numeroDossier || '')));
+    for (let i = 0; i < cles.length; i++) if (foin.indexOf(cles[i]) < 0) return false;
+    return true;
+  });
 }
 
 function _cmdSortRows(rows) {
