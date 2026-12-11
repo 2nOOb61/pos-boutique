@@ -3417,38 +3417,48 @@ function _updateCommande_(data) {
   const errMontant = _validerMontantsPositifs_(data || {});
   if (errMontant) return { ok:false, error: errMontant };
   _ensureTailCols_(sh, 31, ['UID','Cloture_Motif','Cloture_Reste','Cloture_Par']);
-  const rows = sh.getDataRange().getValues();
+  // LECTURE BORNÉE À LA COLONNE DES ID. Cette lecture ne servait qu'à UNE chose :
+  // trouver la ligne qui porte `data.id`. Tout le reste de la mise à jour écrit par
+  // `sh.getRange(ligne, …)` et ne relit jamais la table chargée. La feuille
+  // ENTIÈRE était donc relue — 33 000 cellules pour 1122 commandes — à chaque
+  // modification de commande : c'est le même coût que la lecture de la page
+  // Commandes avant 830cfd8, et il alimente les refus « Invocations simultanées
+  // trop nombreuses : Feuilles de calcul » du script. Une colonne suffit.
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return { ok:false, error:'Commande introuvable' };
+  const ids = sh.getRange(2, 1, lastRow - 1, 1).getValues();
   const rawStatus = data.statut || data.status;
-  for (let i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) !== String(data.id)) continue;
+  for (let i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]) !== String(data.id)) continue;
+    const ligne = i + 2;                 // n° de ligne dans la feuille
 
     // E : le serveur arbitre le statut, il ne le recopie pas.
-    const g = _clotureGuard_(ss, sh, i+1, data, rawStatus);
+    const g = _clotureGuard_(ss, sh, ligne, data, rawStatus);
     if (!g.ok) return g;
     const sheetStatut = g.statut;
 
     if (sheetStatut) {
-      sh.getRange(i+1, 20).setValue(sheetStatut);
+      sh.getRange(ligne, 20).setValue(sheetStatut);
       if (sheetStatut === 'Terminée') {
-        sh.getRange(i+1, 32).setValue(g.motif || '');
-        sh.getRange(i+1, 33).setValue(Number(g.reste) || 0);
-        sh.getRange(i+1, 34).setValue(g.par || '');
+        sh.getRange(ligne, 32).setValue(g.motif || '');
+        sh.getRange(ligne, 33).setValue(Number(g.reste) || 0);
+        sh.getRange(ligne, 34).setValue(g.par || '');
         _logAction_((Number(g.reste) || 0) > CLOTURE_TOL_ ? 'COMMANDE_CLOTURE_CREANCE' : 'COMMANDE_CLOTURE',
           g.par || 'inconnu',
           'CMD #' + String(data.id) + ' — reste ' + (Number(g.reste) || 0) + ' Ar' +
           (g.motif ? ' — ' + g.motif : ''));
       }
     }
-    if (data.dateFinalisation) sh.getRange(i+1, 21).setValue(data.dateFinalisation);
-    if (data.saleId)           sh.getRange(i+1, 22).setValue(String(data.saleId));
-    if (data.adresseLivraison !== undefined) sh.getRange(i+1, 8).setValue(data.adresseLivraison); // col H = Adresse_Livraison
-    if (data.deliveryMode !== undefined)     sh.getRange(i+1, 7).setValue(data.deliveryMode);     // col G = Mode_Livraison
-    if (data.dateLivraison !== undefined)     sh.getRange(i+1, 10).setValue(data.dateLivraison);     // col J = Date_Livraison (client)
-    if (data.dateLivraisonProd !== undefined) sh.getRange(i+1, 23).setValue(data.dateLivraisonProd); // col W = Date_Livraison_Prod
-    if (data.dateBAT !== undefined)           sh.getRange(i+1, 24).setValue(data.dateBAT);           // col X = Date_BAT
-    if (data.fraisLivraison !== undefined)   sh.getRange(i+1, 9).setValue(Number(data.fraisLivraison)||0);  // col I = Frais_Livraison
-    if (data.subtotal !== undefined)         sh.getRange(i+1, 11).setValue(Number(data.subtotal)||0);       // col K = Sous_Total
-    if (data.total !== undefined)            sh.getRange(i+1, 13).setValue(Number(data.total)||0);          // col M = Total
+    if (data.dateFinalisation) sh.getRange(ligne, 21).setValue(data.dateFinalisation);
+    if (data.saleId)           sh.getRange(ligne, 22).setValue(String(data.saleId));
+    if (data.adresseLivraison !== undefined) sh.getRange(ligne, 8).setValue(data.adresseLivraison); // col H = Adresse_Livraison
+    if (data.deliveryMode !== undefined)     sh.getRange(ligne, 7).setValue(data.deliveryMode);     // col G = Mode_Livraison
+    if (data.dateLivraison !== undefined)     sh.getRange(ligne, 10).setValue(data.dateLivraison);     // col J = Date_Livraison (client)
+    if (data.dateLivraisonProd !== undefined) sh.getRange(ligne, 23).setValue(data.dateLivraisonProd); // col W = Date_Livraison_Prod
+    if (data.dateBAT !== undefined)           sh.getRange(ligne, 24).setValue(data.dateBAT);           // col X = Date_BAT
+    if (data.fraisLivraison !== undefined)   sh.getRange(ligne, 9).setValue(Number(data.fraisLivraison)||0);  // col I = Frais_Livraison
+    if (data.subtotal !== undefined)         sh.getRange(ligne, 11).setValue(Number(data.subtotal)||0);       // col K = Sous_Total
+    if (data.total !== undefined)            sh.getRange(ligne, 13).setValue(Number(data.total)||0);          // col M = Total
     // col O = Restant : PLUS JAMAIS écrit depuis le client (cf. B). `data.restant`
     // est ignoré ; le solde est recalculé en fin de mise à jour d'après le total
     // et le journal des encaissements.
@@ -3456,53 +3466,53 @@ function _updateCommande_(data) {
       const _its  = Array.isArray(data.items) ? data.items : [];
       const _arts = _its
         .map(it => `${it.name||'?'}×${Math.round(Number(it.qty)||1)}@${Math.round(Number(it.price)||0)}`).join('|');
-      sh.getRange(i+1, 6).setValue(_arts);
+      sh.getRange(ligne, 6).setValue(_arts);
       // Personnalisation par article (col 30, JSON aligné par index) maintenue en phase
       const _needP = 30 - sh.getMaxColumns();
       if (_needP > 0) sh.insertColumnsAfter(sh.getMaxColumns(), _needP);
-      sh.getRange(i+1, 30).setValue(JSON.stringify(_its.map(it => String(it.perso || ''))));
+      sh.getRange(ligne, 30).setValue(JSON.stringify(_its.map(it => String(it.perso || ''))));
     }
-    if (data.clientName !== undefined)       _setTextCell_(sh, i+1, 4, data.clientName);    // col D = Client_Nom (texte)
-    if (data.clientContact !== undefined)    _setTextCell_(sh, i+1, 5, data.clientContact); // col E = Client_Contact (texte : évite #ERROR! sur "+261…")
-    if (data.remise !== undefined)           sh.getRange(i+1, 12).setValue(Number(data.remise)||0);   // col L = Remise
+    if (data.clientName !== undefined)       _setTextCell_(sh, ligne, 4, data.clientName);    // col D = Client_Nom (texte)
+    if (data.clientContact !== undefined)    _setTextCell_(sh, ligne, 5, data.clientContact); // col E = Client_Contact (texte : évite #ERROR! sur "+261…")
+    if (data.remise !== undefined)           sh.getRange(ligne, 12).setValue(Number(data.remise)||0);   // col L = Remise
     // col N = Accompte : recalculé avec le reste (c'est le MÊME calcul, deux faces
     // d'un seul résultat). On n'accepte `data.accompte` que pour une commande
     // dont aucun encaissement n'est journalisé (reprise de données anciennes).
     if (data.accompte !== undefined && !_aEncaissements_(ss, String(data.id), null)) {
-      sh.getRange(i+1, 14).setValue(Number(data.accompte)||0);
+      sh.getRange(ligne, 14).setValue(Number(data.accompte)||0);
     }
-    if (data.depositMethod !== undefined)    sh.getRange(i+1, 16).setValue(data.depositMethod);  // col P = Mode_Paiement (acompte)
-    if (data.depositProvider !== undefined)  _setTextCell_(sh, i+1, 17, data.depositProvider);   // col Q = Opérateur Mobile Money — texte
-    if (data.depositRef !== undefined)       _setTextCell_(sh, i+1, 18, data.depositRef);        // col R = Réf paiement (Mobile Money) — texte
-    if (data.notes !== undefined)            sh.getRange(i+1, 19).setValue(data.notes);        // col S = Notes
+    if (data.depositMethod !== undefined)    sh.getRange(ligne, 16).setValue(data.depositMethod);  // col P = Mode_Paiement (acompte)
+    if (data.depositProvider !== undefined)  _setTextCell_(sh, ligne, 17, data.depositProvider);   // col Q = Opérateur Mobile Money — texte
+    if (data.depositRef !== undefined)       _setTextCell_(sh, ligne, 18, data.depositRef);        // col R = Réf paiement (Mobile Money) — texte
+    if (data.notes !== undefined)            sh.getRange(ligne, 19).setValue(data.notes);        // col S = Notes
     if (data.attachments !== undefined) {                                                      // col Y = Pièces_Jointes (JSON)
       const need = 25 - sh.getMaxColumns();
       if (need > 0) sh.insertColumnsAfter(sh.getMaxColumns(), need);
-      sh.getRange(i+1, 25).setValue(JSON.stringify(Array.isArray(data.attachments) ? data.attachments : []));
+      sh.getRange(ligne, 25).setValue(JSON.stringify(Array.isArray(data.attachments) ? data.attachments : []));
     }
     if (data.remarque !== undefined) {                                                         // col 26 = Remarque (finance)
       const need = 26 - sh.getMaxColumns();
       if (need > 0) sh.insertColumnsAfter(sh.getMaxColumns(), need);
-      sh.getRange(i+1, 26).setValue(String(data.remarque || ''));
+      sh.getRange(ligne, 26).setValue(String(data.remarque || ''));
     }
     if (data.poles !== undefined) {                                                            // col 27 = Poles (pôles atelier)
       const need = 27 - sh.getMaxColumns();
       if (need > 0) sh.insertColumnsAfter(sh.getMaxColumns(), need);
-      sh.getRange(i+1, 27).setValue(JSON.stringify(Array.isArray(data.poles) ? data.poles : []));
+      sh.getRange(ligne, 27).setValue(JSON.stringify(Array.isArray(data.poles) ? data.poles : []));
     }
     if (data.finaliseParUser !== undefined) {                                                  // col 28 = qui a finalisé (username)
       const need = 28 - sh.getMaxColumns();
       if (need > 0) sh.insertColumnsAfter(sh.getMaxColumns(), need);
-      sh.getRange(i+1, 28).setValue(String(data.finaliseParUser || ''));
+      sh.getRange(ligne, 28).setValue(String(data.finaliseParUser || ''));
     }
     if (data.finaliseParLabel !== undefined) {                                                 // col 29 = qui a finalisé (libellé)
       const need = 29 - sh.getMaxColumns();
       if (need > 0) sh.insertColumnsAfter(sh.getMaxColumns(), need);
-      sh.getRange(i+1, 29).setValue(String(data.finaliseParLabel || ''));
+      sh.getRange(ligne, 29).setValue(String(data.finaliseParLabel || ''));
     }
     // B : le solde découle du total et des encaissements vérifiés — toujours,
     // et quel que soit le champ que la mise à jour vient de toucher.
-    var solde = _majResteCommande_(ss, String(data.id), i+1, null);
+    var solde = _majResteCommande_(ss, String(data.id), ligne, null);
     // Une seule ligne par commande : on sort à la première trouvée, comme
     // handleGetCommandes qui ne retient lui aussi que la première occurrence.
     return { ok:true, accompte: solde ? solde.encaisse : null,
