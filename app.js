@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '258 · 2026-12-11';
+const APP_VERSION = '259 · 2026-12-11';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -8450,7 +8450,19 @@ function _cmdSectionDe(r) {
 // sur la liste FILTRÉE COMPLÈTE (pas sur la page) : un en-tête qui annonce « 88 » alors
 // que la pagination n'en a gardé que 20 serait un compteur faux.
 function _cmdGroupes(rows) {
-  if (_cmdGroupBy === 'aucun') return null;
+  // UNE RECHERCHE NE GROUPE PAS. L'état replié des sections est mémorisé d'un
+  // jour sur l'autre (pos-cmd-grp-fermes) et _cmdGroupeHtml n'affiche alors que
+  // l'en-tête. Taper le nom d'un client dont la commande tombait dans une
+  // section repliée des semaines plus tôt rendait donc un en-tête « 1 commande »
+  // et AUCUNE ligne : la recherche paraissait ne rien trouver alors que le
+  // filtre avait bien trouvé. Reproduit : 2 commandes trouvées, 0 affichée.
+  //
+  // Ouvrir d'office les sections aurait rendu le clic « replier » inopérant
+  // pendant la recherche. Chercher est un acte de consultation, pas de
+  // parcours : on rend donc la liste à plat, paginée normalement. Les sections
+  // et leur état replié reviennent intacts dès que le champ est vidé — rien
+  // n'est effacé ici.
+  if (_cmdGroupBy === 'aucun' || _cmdSearch.trim()) return null;
   const par = new Map();
   rows.forEach(r => {
     const k = _cmdSectionDe(r);
