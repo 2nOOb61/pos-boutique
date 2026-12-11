@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '256 · 2026-12-10';
+const APP_VERSION = '257 · 2026-12-11';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -5114,11 +5114,43 @@ async function toggleUserActive(idx) {
   _warnUserSync(await saveUserToScript(_userSyncPayload(u)), u.label || u.username);
 }
 
-// Ventes en attente (hors ligne)
+// La file de reprise n'a PAS pu être écrite. C'est le seul cas où une saisie
+// peut disparaître pour de bon : le serveur ne l'a pas, et le poste ne la
+// gardera pas. L'opérateur doit l'apprendre tout de suite, de façon bloquante
+// — pas par un toast de trois secondes qui lui affirme le contraire.
+function _alerteFileNonEcrite(quoi) {
+  try { showToast(' ' + quoi + ' NON mise en file — stockage local saturé', 'error'); } catch(_) {}
+  console.error('[Storage] file de reprise non écrite :', quoi);
+  try {
+    alert('ATTENTION — ' + quoi + ' n\'a PAS pu être mise en file d\'attente :\n'
+        + 'le stockage local de ce poste est saturé ou inaccessible.\n\n'
+        + 'Elle sera PERDUE si la page est rechargée ou fermée.\n\n'
+        + 'Notez-la sur papier et prévenez l\'administrateur.');
+  } catch(_) {}
+}
+
+// Ventes en attente (hors ligne). Avec la file des commandes, c'est la SEULE
+// donnée que le serveur n'a pas : si cette clé n'est pas écrite, la vente
+// n'existe plus au rechargement du poste. Or elle s'écrivait sans aucun
+// garde-fou, alors que les grosses caches — que le serveur sait reconstruire —
+// passent, elles, par safeLocalSet. L'écriture récupère donc de l'espace et
+// réessaie, et son échec est RENDU à l'appelant au lieu d'être tu.
+// La relecture est protégée aussi : un JSON abîmé jetait la vente par une
+// exception avant même qu'on tente de l'écrire. Le contenu illisible est mis
+// de côté plutôt qu'écrasé — il peut encore contenir des ventes.
 function savePendingSale(sale) {
-  const pending = JSON.parse(localStorage.getItem('pos-pending-sales') || '[]');
+  let pending = [];
+  try {
+    const brut = localStorage.getItem('pos-pending-sales') || '[]';
+    const lu = JSON.parse(brut);
+    if (Array.isArray(lu)) pending = lu;
+    else throw new Error('pos-pending-sales n\'est pas un tableau');
+  } catch(e) {
+    console.error('[Storage] pos-pending-sales illisible — mis de côté :', e);
+    try { localStorage.setItem('pos-pending-sales-abime', localStorage.getItem('pos-pending-sales') || ''); } catch(_) {}
+  }
   pending.push(sale);
-  localStorage.setItem('pos-pending-sales', JSON.stringify(pending));
+  return safeLocalSet('pos-pending-sales', JSON.stringify(pending));
 }
 
 async function syncPendingOfflineSales() {
@@ -5571,9 +5603,10 @@ async function deleteProductFromScript(id) {
 async function syncToAppsScript(sale) {
   if (!APPS_SCRIPT_URL) return;
   if (!navigator.onLine) {
-    savePendingSale(sale);
+    const _enFile = savePendingSale(sale);
     updatePendingBadge();
-    showToast(' Hors ligne — vente mise en file d\'attente', 'info');
+    if (_enFile) showToast(' Hors ligne — vente mise en file d\'attente', 'info');
+    else _alerteFileNonEcrite('Cette vente');
     return;
   }
   // Une vente issue d'une commande/réservation reste attribuée au commercial qui
@@ -5589,9 +5622,10 @@ async function syncToAppsScript(sale) {
   } else {
     const errMsg = r ? (r.error || 'Erreur inconnue') : 'Connexion impossible';
     console.error('Sync vente échouée:', errMsg);
-    savePendingSale(sale);
+    const _enFile = savePendingSale(sale);
     updatePendingBadge();
-    showToast(' Google Sheets inaccessible — vente mise en file. ' + errMsg, 'error');
+    if (_enFile) showToast(' Google Sheets inaccessible — vente mise en file. ' + errMsg, 'error');
+    else _alerteFileNonEcrite('Cette vente');
   }
 }
 
@@ -9591,11 +9625,19 @@ function rejectCommandeModif(modId) {
 // (col 31) et répond { ok:true, dedup:true }.
 const _CMD_QUEUE_KEY = 'pos-pending-commandes';
 function _cmdQueueRead(){ try { return JSON.parse(localStorage.getItem(_CMD_QUEUE_KEY) || '[]'); } catch(e) { return []; } }
-function _cmdQueueWrite(q){ try { localStorage.setItem(_CMD_QUEUE_KEY, JSON.stringify((q || []).slice(-200))); } catch(e) {} }
+// L'échec était avalé par un `catch(e) {}` vide : la commande sortait de la
+// file sans que personne ne l'apprenne. On passe par safeLocalSet (récupération
+// d'espace puis réessai) et on REND le résultat — seul l'ajout est critique,
+// un retrait ou une réécriture perdus font au pire rejouer une écriture que le
+// serveur dédoublonne par uid.
+function _cmdQueueWrite(q){
+  return safeLocalSet(_CMD_QUEUE_KEY, JSON.stringify((q || []).slice(-200)));
+}
 function _cmdQueuePush(job){
-  if (!job || !job.uid) return;
+  if (!job || !job.uid) return false;
   const q = _cmdQueueRead().filter(x => x && String(x.uid) !== String(job.uid));
-  q.push(job); _cmdQueueWrite(q);
+  q.push(job);
+  return _cmdQueueWrite(q);
 }
 function _cmdQueueDrop(uid){
   if (!uid) return;
@@ -9722,7 +9764,7 @@ async function syncCommandeToSheets(cmd) {
   // perd le réseau, se recharge ou se ferme pendant la requête, la commande est
   // déjà inscrite pour reprise. Rien ne dépend plus du retour de cet appel-ci.
   cmd._syncPending = uid;
-  _cmdQueuePush({ id: cmd.id, uid, commande: payload, ts: Date.now() });
+  const _enFile = _cmdQueuePush({ id: cmd.id, uid, commande: payload, ts: Date.now() });
   try { saveData(); } catch(_) {}
   _updateCmdPendingBadge();
   let r = null;
@@ -9737,7 +9779,10 @@ async function syncCommandeToSheets(cmd) {
     // faible) n'est plus comptée comme un succès : la commande reste en file.
     console.warn('Commande non confirmée par le Sheet — mise en file de reprise :',
                  (r && r.error) || 'réponse illisible ou connexion impossible');
-    try { showToast('Commande en attente d\'envoi — reprise automatique', 'warning'); } catch(_) {}
+    // Ni le Sheet ni la file ne la détiennent : annoncer une « reprise
+    // automatique » serait faux, c'est le cas où la saisie se perd vraiment.
+    if (_enFile) { try { showToast('Commande en attente d\'envoi — reprise automatique', 'warning'); } catch(_) {} }
+    else _alerteFileNonEcrite('Cette commande');
   }
   _updateCmdPendingBadge();
   // Uploader les photos sur Drive (en arrière-plan) → pièces jointes partagées,
