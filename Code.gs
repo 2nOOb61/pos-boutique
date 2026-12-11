@@ -1249,6 +1249,42 @@ function handleDeleteSale(data) {
   } finally { try { lock.releaseLock(); } catch(e) {} }
 }
 
+// PROCHAIN ID SÉQUENTIEL DE DOSSIER — un seul calcul pour les deux écrivains.
+//
+// La colonne A mêle deux familles d'ids : les séquentiels D#### que le serveur
+// écrit (1502 à ce jour) et ceux que le client fabrique lui-même,
+// D_CMD_<id> / D_RES_<id> (1347). Seuls les premiers forment une suite.
+//
+// Or les deux écrivains calculaient ce maximum différemment, et l'un avalait
+// les ids du client : `replace(/[^\d]/g,'')` transforme D_CMD_23_333460000 en
+// 23333460000, et le maximum sortait à 1,78 × 10²⁷ — au-delà de la portée des
+// entiers en virgule flottante, où max + 1 === max. Une seule création de
+// dossier manuel aurait donc suffi à ce que TOUS les dossiers suivants portent
+// le même id, et la contamination gagnait l'autre écrivain : son
+// `replace('D','')` aurait lu cette ligne comme un nombre valide.
+//
+// D'où ce calcul unique, qui ne regarde QUE /^D\d{1,7}$/ — les ids du client
+// sont ignorés, et une ligne aberrante ne peut plus emporter la suite.
+function _maxIdSeqDossier_(rows) {
+  let max = 0;
+  for (let i = 1; i < rows.length; i++) {
+    const id = String(((rows[i] || [])[0]) || '');
+    if (!/^D\d{1,7}$/.test(id)) continue;
+    const n = Number(id.slice(1));
+    if (n > max) max = n;
+  }
+  return max;
+}
+
+// Les ids déjà pris, pour n'en réutiliser aucun. Le maximum ci-dessus suffit en
+// théorie ; ce relevé est la garantie, lui, qu'aucun doublon ne peut sortir
+// d'ici même si la suite a des trous ou une ligne biscornue.
+function _idsDossierPris_(rows) {
+  const pris = {};
+  for (let i = 1; i < rows.length; i++) pris[String(((rows[i] || [])[0]) || '')] = 1;
+  return pris;
+}
+
 function creerDossiersFromVente_(ss, sale) {
   const sh = ss.getSheetByName(SHEET_DOSSIERS);
   if (!sh) return;
@@ -1257,18 +1293,24 @@ function creerDossiersFromVente_(ss, sale) {
   return _lockedCall_(function() {
     const now    = new Date();
     const rows   = sh.getDataRange().getValues();
-    const lastId = rows.length > 1
-      ? Math.max(...rows.slice(1).map(r => Number(String(r[0]).replace('D','')) || 0))
-      : 0;
-    let nextId = lastId + 1;
+    const pris   = _idsDossierPris_(rows);
+    let nextId   = _maxIdSeqDossier_(rows) + 1;
+    // Rend le prochain numéro libre — jamais un déjà pris, même si le maximum
+    // s'est trouvé faussé par une ligne héritée.
+    const numLibre = function() {
+      while (pris['D' + String(nextId).padStart(4,'0')]) nextId++;
+      const n = nextId++;
+      pris['D' + String(n).padStart(4,'0')] = 1;
+      return n;
+    };
 
     // Batch write : tous les dossiers en une seule requête
     const clientLabel = sale.clientName || sale.clientContact || sale.caissier || 'Client';
     const batchRows = sale.items.map(item => {
-      const dossId = 'D' + String(nextId).padStart(4,'0');
-      const row = [dossId, 'POS-'+sale.id+'-'+nextId, clientLabel,
+      const n = numLibre();
+      const dossId = 'D' + String(n).padStart(4,'0');
+      const row = [dossId, 'POS-'+sale.id+'-'+n, clientLabel,
         item.name, item.qty, 'CREE', 0, now, sale.deliveryDate||'', 'Normale', 'Vente #'+sale.id, ''];
-      nextId++;
       return row;
     });
     if (batchRows.length > 0) {
@@ -1291,11 +1333,11 @@ function handleCreerDossierManuel(data) {
   try {
     lock.waitLock(6000);
     const rows   = sh.getDataRange().getValues();
-    const lastId = rows.length > 1
-      ? Math.max(...rows.slice(1).map(r => Number(String(r[0]).replace(/[^\d]/g,'')) || 0))
-      : 0;
-    const dossId  = 'D' + String(lastId + 1).padStart(4,'0');
-    const numDoss = 'MAN-' + String(lastId + 1).padStart(4,'0');
+    const pris   = _idsDossierPris_(rows);
+    let num      = _maxIdSeqDossier_(rows) + 1;
+    while (pris['D' + String(num).padStart(4,'0')]) num++;
+    const dossId  = 'D' + String(num).padStart(4,'0');
+    const numDoss = 'MAN-' + String(num).padStart(4,'0');
     const now     = new Date();
     const livDate = d.dateLivraison ? new Date(d.dateLivraison) : '';
 
