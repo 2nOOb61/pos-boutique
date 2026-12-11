@@ -497,6 +497,7 @@ function doPost(e) {
     else if (action === 'getJournal')        result = handleGetJournal(data);
     // Nouveaux modules
     else if (action === 'getDossiers')       result = handleGetDossiers(data);
+    else if (action === 'getDossiersIndex')  result = handleGetDossiersIndex();
     else if (action === 'saveDossier')       result = handleSaveDossier(data);
     else if (action === 'updateDossier')     result = handleUpdateDossier(data);
     else if (action === 'cloturerDossier')   result = handleCloturerDossier(data);
@@ -659,6 +660,7 @@ function doGet(e) {
     if (action === 'getFinition')      return jsonResp(handleGetFinition(e.parameter));
     if (action === 'getArretsCaisse')  return jsonResp(handleGetArretsCaisse(e.parameter));
     if (action === 'getDossiers')     return jsonResp(handleGetDossiers(e.parameter));
+    if (action === 'getDossiersIndex') return jsonResp(handleGetDossiersIndex());
     if (action === 'getTaches')       return jsonResp(handleGetTaches(e.parameter));
     if (action === 'getDashboard')    return jsonResp(handleGetDashboard());
     if (action === 'getSuivi')        return jsonResp(handleGetSuivi(e.parameter));
@@ -3637,6 +3639,50 @@ function handleGetDossiers(data) {
     list = list.filter(d => d.statut === data.statut);
   }
   return { ok:true, dossiers:list.reverse() };
+}
+
+// INDEX MAIGRE DES DOSSIERS — TOUS, sans plafond.
+//
+// handleGetDossiers ne renvoie que les 300 DERNIÈRES lignes, et son filtre
+// `statut` s'applique APRÈS cette coupe : il ne rattrape donc rien de plus
+// ancien. Mesuré sur la feuille : 2859 dossiers, dont 2449 encore ouverts.
+// Couper sur l'état plutôt que sur l'ancienneté ne filtrerait que 14 % — et le
+// payload complet pèse 1170 Ko en 15 s, soit exactement le mal qu'on vient de
+// soigner sur les commandes.
+//
+// Or le client n'a pas besoin de tout. Ce qui lui manque, c'est de SAVOIR
+// qu'un dossier existe, et où il en est. Quatre champs y suffisent : l'id, la
+// référence lisible, le statut et la progression — cette dernière étant déjà
+// calculée ici même, états manuels compris, et réécrite à chaque pointage.
+// 48 octets par dossier : 135 Ko pour les 2859, en UN appel, 11 % du payload
+// complet. Le reste (client, produit, notes, états manuels) ne sert qu'aux
+// écrans qui listent des dossiers, et ceux-là continuent de lire les 300
+// derniers en entier.
+function handleGetDossiersIndex() {
+  const sh = getSS().getSheetByName(SHEET_DOSSIERS);
+  if (!sh) return { ok:true, index:[], total:0 };
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return { ok:true, index:[], total:0 };
+  // Colonnes A..G seulement : Id, NumeroDossier, Client, Produit, Quantite,
+  // Statut, Progression. On s'arrête à G — inutile de tirer les 18 colonnes.
+  const rows = sh.getRange(2, 1, lastRow - 1, 7).getValues();
+  // UNE entrée par dossier, pas par ligne. La feuille porte des ids en double
+  // (12 constatés, hérités d'un import POS passé deux fois) : sans ce
+  // regroupement `total` compterait des lignes et non des dossiers, et savoir
+  // laquelle des deux lignes l'emporte dépendrait de l'ordre d'écrasement chez
+  // le client. La DERNIÈRE ligne gagne — c'est déjà ce que résout
+  // handleGetDossiers, qui renvoie la liste inversée et que le client parcourt
+  // au `.find()`. L'index dit donc la même chose que le payload complet.
+  const out = [], pos = {};
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r[0]) continue;
+    const id = String(r[0]);
+    const e  = [ id, String(r[1] || ''), String(r[5] || ''), Number(r[6]) || 0 ];
+    if (pos[id] === undefined) { pos[id] = out.length; out.push(e); }
+    else out[pos[id]] = e;
+  }
+  return { ok:true, index: out, total: out.length };
 }
 
 // ── Persistance dossier RES/CMD depuis le frontend ─────────

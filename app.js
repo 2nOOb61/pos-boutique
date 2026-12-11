@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '257 · 2026-12-11';
+const APP_VERSION = '258 · 2026-12-11';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -697,6 +697,7 @@ async function doLogin() {
         loadUsersFromScript().catch(() => {}),
         loadReservationsFromScript().catch(() => {}),
         loadCommandesFromScript().catch(() => {}),
+        loadDossiersIndexFromScript().catch(() => {}),
         loadModifsFromScript().catch(() => {}),
         loadLivEtatsFromScript().catch(() => {}),
         loadLivJournalFromScript().catch(() => {}),
@@ -5377,7 +5378,7 @@ async function apiCall(payload) {
   if (!APPS_SCRIPT_URL) return null;
 
   // ── LECTURES & LOGIN : requête GET avec params individuels ─
-  const getActions = ['getProducts', 'getSales', 'ping', 'initSheets', 'login', 'getUsers', 'getReservations', 'getCommandes', 'getCommandesIndex', 'getEncaissements', 'getDepenses', 'getCoursesLibres', 'getLivraisonsEtats', 'getLivraisonsJournal', 'getBats', 'getFinition', 'getArretsCaisse', 'getJournal', 'getDossiers', 'getTaches', 'getDashboard', 'getControlPatron', 'getComments', 'getNotifs', 'getModifs', 'getShopConfig', 'getRythme', 'getDriveFolderUrl', 'getSharedFiles', 'getMachineSessions', 'getMatieres', 'getMouvementsMatieres'];
+  const getActions = ['getProducts', 'getSales', 'ping', 'initSheets', 'login', 'getUsers', 'getReservations', 'getCommandes', 'getCommandesIndex', 'getEncaissements', 'getDepenses', 'getCoursesLibres', 'getLivraisonsEtats', 'getLivraisonsJournal', 'getBats', 'getFinition', 'getArretsCaisse', 'getJournal', 'getDossiers', 'getDossiersIndex', 'getTaches', 'getDashboard', 'getControlPatron', 'getComments', 'getNotifs', 'getModifs', 'getShopConfig', 'getRythme', 'getDriveFolderUrl', 'getSharedFiles', 'getMachineSessions', 'getMatieres', 'getMouvementsMatieres'];
   if (getActions.includes(payload.action)) {
     const buildUrl = () => {
       let url = APPS_SCRIPT_URL + '?action=' + payload.action;
@@ -10965,15 +10966,22 @@ function _createDossierFromSource(type, source) {
   const prefix   = type === 'commande' ? 'CMD' : 'RES';
   const produit  = (source.items||[]).map(i => i.name).join(', ') || 'Articles';
   const quantite = (source.items||[]).reduce((s,i) => s + (i.qty||1), 0);
+  // Le dossier n'est pas dans la liste chargée — mais il peut parfaitement
+  // EXISTER au Sheet, hors des 300 dernières lignes que le serveur renvoie.
+  // L'index maigre le dit, et donne son état réel. Sans lui on repartait à
+  // CREE / 0 % en écrasant l'avancement à l'écran, et on payait un saveDossier
+  // par commande en cours à chaque ouverture de la page.
+  const connu = (dossiersIndex && dossiersIndex[String(dossierId)]) || null;
   const dossier  = {
     id: dossierId,
     // Référence LISIBLE dérivée de la date (= n° de facture du ticket), pas de l'uid interne.
-    numeroDossier: `${prefix}-${_factureNum(source)}`,
+    // Celle du Sheet l'emporte quand le dossier y existe déjà.
+    numeroDossier: (connu && connu.num) || `${prefix}-${_factureNum(source)}`,
     client:      source.clientName,
     produit,
     quantite,
-    statut:      'CREE',
-    progression: 0,
+    statut:      (connu && connu.statut) || 'CREE',
+    progression: connu ? (Number(connu.prog) || 0) : 0,
     dateCreation: new Date().toLocaleDateString('fr-FR'),
     priorite:    'Normale',
     sourceVente: `${type === 'commande' ? 'Commande' : 'Réservation'} #${source.id}`,
@@ -10984,8 +10992,10 @@ function _createDossierFromSource(type, source) {
     dateBAT:           source.dateBAT || ''
   };
   dossiers.push(dossier);
-  // Persister dans Sheets pour visibilité multi-postes
-  if (APPS_SCRIPT_URL) {
+  // Persister dans Sheets pour visibilité multi-postes — sauf si l'index dit
+  // qu'il y est déjà : handleSaveDossier serait idempotent, mais l'appel se
+  // paierait quand même, multiplié par le nombre de commandes en cours.
+  if (APPS_SCRIPT_URL && !connu) {
     apiCall({
       action:    'saveDossier',
       dossier:   dossier,
@@ -11093,7 +11103,53 @@ function _dedupDossiers() {
   }
 }
 
+// ── INDEX MAIGRE DES DOSSIERS ──────────────────────────────────
+// `dossiers` n'est JAMAIS persisté — aucune clé pos-dossiers n'existe — et
+// aucune ouverture de session ne le charge. À la première entrée dans les
+// Commandes la liste est donc VIDE, et _createDossierFromSource ne trouvant
+// rien fabrique pour chaque commande en cours un dossier neuf à CREE / 0 %,
+// qu'il pousse au Sheet. Les 300 derniers dossiers que handleGetDossiers veut
+// bien renvoyer n'y changent rien : au-delà, le poste ne sait pas que le
+// dossier existe. Mesuré sur la feuille : 2859 dossiers, 300 visibles.
+//
+// Deux dégâts, donc. La production affichée repart à zéro sur un dossier qui
+// est en réalité à 80 %. Et une volée de saveDossier part en parallèle au
+// moment même où la page réclame ses commandes — le Sheet répondant alors
+// « Invocations simultanées trop nombreuses » à tout le monde.
+//
+// L'index dit, pour les 2859 dossiers et en 135 Ko, lesquels existent et où
+// ils en sont. Il est gardé en localStorage : dès le second chargement il est
+// là avant le premier _ensureDossierLinks.
+let dossiersIndex   = {};     // id -> { num, statut, prog }
+let _dosIdxLoadedAt = 0;
+
+function _dossiersIndexFromCache() {
+  try {
+    const b = JSON.parse(localStorage.getItem('pos-dossiers-index') || 'null');
+    if (b && typeof b === 'object' && !Array.isArray(b)) dossiersIndex = b;
+  } catch(e) { console.warn('[Dossiers] index local illisible', e); }
+}
+
+async function loadDossiersIndexFromScript(opts) {
+  if (!APPS_SCRIPT_URL) return;
+  const force = !!(opts && opts.force);
+  if (!force && _dosIdxLoadedAt && Date.now() - _dosIdxLoadedAt < 120000) return;
+  const r = await apiCall({ action: 'getDossiersIndex' });
+  if (!r || !r.ok || !Array.isArray(r.index)) return;
+  const idx = {};
+  r.index.forEach(e => {
+    if (!e || !e[0]) return;
+    idx[String(e[0])] = { num: String(e[1] || ''), statut: String(e[2] || ''), prog: Number(e[3]) || 0 };
+  });
+  dossiersIndex   = idx;
+  _dosIdxLoadedAt = Date.now();
+  safeLocalSet('pos-dossiers-index', JSON.stringify(idx));
+}
+
 function _ensureDossierLinks() {
+  // Index pas encore en mémoire : le relire du cache AVANT de reconstruire les
+  // liens, sinon la reconstruction refabriquerait les dossiers à zéro.
+  if (!dossiersIndex || !Object.keys(dossiersIndex).length) _dossiersIndexFromCache();
   let needsSave = false;
   commandes.forEach(c => {
     if (c.status === 'pending') {
