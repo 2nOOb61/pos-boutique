@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '261 · 2026-12-11';
+const APP_VERSION = '262 · 2026-12-12';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -8180,7 +8180,20 @@ function _cmdBucketMatch(r, k) {
 }
 
 function _cmdFilterRows(rows) {
-  let out = rows.filter(r => _cmdBucketMatch(r, _cmdFilter));
+  // UNE RECHERCHE PORTE SUR TOUTES LES FILES, PAS SUR CELLE AFFICHÉE. La page
+  // ouvre sur « En cours » (_cmdFilter = 'EN_COURS'), qui ne garde que les
+  // commandes `pending`, et la recherche s'appliquait DANS cette file : une
+  // commande finalisée restait donc introuvable, bien orthographiée ou non.
+  // Signalé depuis la boutique sur la commande de Preniumita Amara, finalisée
+  // le 10/12 et « pas affichée dans les commandes » : elle attendait dans la
+  // file « Livrées ». Même raison que la liste à plat pendant une recherche —
+  // chercher est un acte de consultation, pas de parcours. Le compteur
+  // l'annonce (_cmdSearchHint) et la file revient dès que le champ est vidé.
+  //
+  // Les filtres commercial et mode, eux, RESTENT appliqués : ils ne sont pas
+  // l'état par défaut de la page, on les a choisis à la main.
+  const cherche = !!_cmdNorm(_cmdSearch);
+  let out = cherche ? rows.slice() : rows.filter(r => _cmdBucketMatch(r, _cmdFilter));
   if (_cmdCaissier !== 'TOUS') out = out.filter(r => _sameOp(r.commercial, _cmdCaissier) || _sameOp(r.c.caissier, _cmdCaissier));
   if (_cmdMode !== 'TOUS')     out = out.filter(r => r.mode === _cmdMode);
   out = _cmdChercher(out, _cmdSearch);
@@ -8218,13 +8231,79 @@ function _cmdChercher(rows, requete) {
   const mots   = q.split(' ').filter(Boolean);
   const utiles = mots.filter(m => !_CMD_CIVILITES[m]);
   const cles   = utiles.length ? utiles : mots;
-  return rows.filter(r => {
-    // Normalisé une seule fois par ligne et par rendu.
-    const foin = r._foin || (r._foin =
-      _cmdNorm(r.client + ' ' + r.contact + ' ' + r.produit + ' ' + r.ref + ' ' + (r.numeroDossier || '')));
+
+  const exact = rows.filter(r => {
+    const foin = _cmdFoin(r);
     for (let i = 0; i < cles.length; i++) if (foin.indexOf(cles[i]) < 0) return false;
     return true;
   });
+  if (exact.length) return exact;
+
+  // REPLI À UNE LETTRE PRÈS — et seulement si la recherche exacte n'a RIEN
+  // trouvé. Signalé depuis la boutique : « prenumita » ne ramenait rien, la
+  // cliente est enregistrée « Preniumita Amara » — un seul « i » d'écart.
+  // Mesuré sur les 1 148 commandes réelles : 0 résultat avant, 1 après.
+  //
+  // Pourquoi un repli et non un critère permanent : tant que la frappe exacte
+  // trouve, elle doit rester seule à l'écran. Un voisinage toujours actif
+  // ajouterait des homonymes approchants à une recherche déjà juste, et le
+  // vendeur ne saurait plus laquelle est la bonne.
+  //
+  // Pourquoi cinq lettres : à une lettre près, un mot court ramène n'importe
+  // quoi (« rina » vaudrait « rita », « lina », « rine »…). En dessous du
+  // seuil, le mot garde l'exigence de sous-chaîne.
+  if (!cles.some(m => m.length >= _CMD_FLOU_MIN)) return exact;
+  return rows.filter(r => {
+    const foin = _cmdFoin(r);
+    const sac  = r._mots || (r._mots = foin.split(' ').filter(Boolean));
+    for (let i = 0; i < cles.length; i++) {
+      const c = cles[i];
+      if (foin.indexOf(c) >= 0) continue;                               // exact
+      if (c.length >= _CMD_FLOU_MIN && _cmdProche(c, sac)) continue;    // à une lettre
+      return false;
+    }
+    return true;
+  });
+}
+
+// La botte de foin d'une ligne, normalisée une seule fois par rendu.
+function _cmdFoin(r) {
+  return r._foin || (r._foin =
+    _cmdNorm(r.client + ' ' + r.contact + ' ' + r.produit + ' ' + r.ref + ' ' + (r.numeroDossier || '')));
+}
+
+// En dessous de cette longueur, pas de tolérance : voir _cmdChercher.
+const _CMD_FLOU_MIN = 5;
+
+function _cmdProche(mot, sac) {
+  for (let i = 0; i < sac.length; i++) if (_cmdUneLettre(mot, sac[i])) return true;
+  return false;
+}
+
+// Vrai si les deux mots ne diffèrent que d'UNE lettre : une lettre changée,
+// une lettre en trop, une lettre en moins, ou deux lettres voisines inversées
+// — les quatre fautes de frappe d'un clavier. « prenumita » / « preniumita »,
+// c'est une lettre en moins ; « preniumtia », une inversion.
+//
+// Écrit en parcours direct plutôt qu'en matrice de Levenshtein : la distance
+// cherchée vaut 1, donc un seul écart autorisé suffit à trancher, et la page repasse tous les mots de 1 148
+// commandes à chaque frappe.
+function _cmdUneLettre(a, b) {
+  if (a === b) return true;
+  const la = a.length, lb = b.length;
+  if (Math.abs(la - lb) > 1) return false;
+  let i = 0;
+  if (la === lb) {
+    while (i < la && a[i] === b[i]) i++;
+    if (i === la) return true;
+    if (a.slice(i + 1) === b.slice(i + 1)) return true;                 // substitution
+    return a[i] === b[i + 1] && a[i + 1] === b[i]                        // inversion
+        && a.slice(i + 2) === b.slice(i + 2);
+  }
+  const lg = la > lb ? a : b;   // la plus longue
+  const ct = la > lb ? b : a;   // la plus courte
+  while (i < ct.length && lg[i] === ct[i]) i++;
+  return lg.slice(i + 1) === ct.slice(i);                                // une lettre en trop
 }
 
 function _cmdSortRows(rows) {
@@ -8260,6 +8339,22 @@ function renderCmdCockpit() {
   _cmdRenderBody(all);   // les lignes sont déjà construites : ne pas les refaire
 }
 
+// CE QUI S'APPLIQUE VRAIMENT, écrit à côté du compteur. Pendant une recherche
+// la file affichée est ignorée (_cmdFilterRows) : sans cette mention, le
+// compteur semblerait contredire la carte « En cours » restée surlignée. Et
+// si un filtre commercial ou mode est posé, il peut encore cacher la commande
+// cherchée : autant le nommer plutôt que de laisser croire à une absence.
+function _cmdSearchHint() {
+  const cherche = !!_cmdNorm(_cmdSearch);
+  const etroit  = [];
+  if (_cmdCaissier !== 'TOUS') etroit.push(_cmdCaissier);
+  if (_cmdMode     !== 'TOUS') etroit.push(_cmdMode);
+  if (cherche && _cmdFilter !== 'TOUS') {
+    return ' · recherche sur toutes les files' + (etroit.length ? ' · limité à ' + etroit.join(' + ') : '');
+  }
+  return (_cmdFilter !== 'TOUS' || etroit.length || _cmdSearch) ? ' · filtré' : '';
+}
+
 // `rows` = lignes déjà construites par l'appelant (rendu complet). Sans argument
 // — changement de filtre, de tri, « afficher plus » — elles sont reconstruites.
 function _cmdRenderBody(rows) {
@@ -8269,7 +8364,7 @@ function _cmdRenderBody(rows) {
   const page = filtered.slice(0, _cmdLimit);
   const totalSum = filtered.reduce((s,r)=>s+r.total,0);
   const restSum  = filtered.reduce((s,r)=>s+r.restant,0);
-  const filteredLbl = (_cmdFilter!=='TOUS'||_cmdCaissier!=='TOUS'||_cmdMode!=='TOUS'||_cmdSearch) ? ' · filtré' : '';
+  const filteredLbl = _cmdSearchHint();
   const count = `<div class="pcok-count">${filtered.length} commande${filtered.length>1?'s':''}${filteredLbl} · Total ${fmt(totalSum)}${restSum>0?` · Restant ${fmt(restSum)}`:''}</div>`;
   const rendu = _cmdVue === 'cartes' ? _cmdCards : _cmdTable;
   // Groupé : chaque section pagine la sienne (l'en-tête annonce le vrai total) — la
