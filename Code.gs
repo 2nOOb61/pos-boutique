@@ -19,7 +19,7 @@ const SHEET_ID = '1Lsf_OhhuKYlSE3S_OpJwzUEy78LBdFDj_1dmYuT70eo'; // ← votre ID
 //
 // La partie après le point médian décrit le dernier changement : elle sert à
 // l'humain qui lit la réponse, le numéro seul sert à la comparaison.
-const SERVER_VERSION = '2 · 2026-12-11 · redressement des dates de saisie';
+const SERVER_VERSION = '10 · 2026-12-15 · liens Drive hors du bloc trié : HSTACK les effaçait';
 
 // Feuilles existantes POS
 const SHEET_PRODUCTS     = 'Produits';
@@ -352,7 +352,8 @@ const AUTH_PUBLIC_ = ['ping', 'login', 'logout'];
 // Comptes et structure des donnees : un jeton de caissier n'y touche pas.
 const AUTH_ADMIN_  = ['saveUser','deleteUser','initSheets','setupBackup','migrateCommandeIds',
                       'migrateDedupDossiers','recalcProgression','recalcRestes',
-                      'diagCommandeErrors','fixCommandeErrors'];
+                      'diagCommandeErrors','fixCommandeErrors',
+                      'setupSuiviBat','rangerFichiersBat'];
 
 function _authMode_() {
   try {
@@ -538,6 +539,11 @@ function doPost(e) {
     else if (action === 'getControlPatron')  result = handleGetControlPatron(data);
     else if (action === 'uploadFile')        result = handleUploadFile(data);
     else if (action === 'getDriveFolderUrl') result = handleGetDriveFolderUrl();
+    // Suivi BAT : vue Sheets auto + arborescence Drive par client. En POST
+    // uniquement : les trois écrivent (feuilles et/ou Drive).
+    else if (action === 'setupSuiviBat')     result = handleSetupSuiviBat(data);
+    else if (action === 'getDossierDriveFolder') result = handleGetDossierDriveFolder(data);
+    else if (action === 'rangerFichiersBat') result = handleRangerFichiersBat(data);
     else if (action === 'clearAllData')      result = handleClearAllData(data);
     else if (action === 'addComment')        result = handleAddComment(data);
     else if (action === 'setCommentReactions') result = handleSetCommentReactions(data);
@@ -2195,15 +2201,35 @@ function handleAddBat(data) {
       sh.getRange(1, 19, 1, 4).setValues([['RetourPhysiqueAt','RetourPhysiquePar','RetourPhysiqueRecu','RetourPhysiqueModifs']]);
     }
 
-    // Ligne déjà présente pour ce BAT (upsert par ID) + son contenu actuel.
-    let rowIndex = 0, prev = null;
+    // Ligne(s) déjà présente(s) pour ce BAT (upsert par ID) + leur contenu actuel.
+    // ⚠️ TOUTES les lignes portant cet ID sont collectées, pas seulement la
+    // première. La feuille en porte au moins un doublon (BATmx2vsm53d7fa, dossier
+    // D_CMD_Cmwyon5p51s6j, relevé le 2026-12-15) : la boucle s'arrêtait au premier
+    // ID trouvé, donc la seconde ligne restait FIGÉE pour toujours sur « à envoyer »
+    // pendant que la première passait à « validé ». Le dossier ressortait alors
+    // deux fois, avec deux états contraires, dans la feuille de suivi comme dans
+    // `getBats`. Réécrire toutes les lignes les fait converger sans rien supprimer.
+    let rowIndexes = [], rowIndex = 0, prev = null;
     const last = sh.getLastRow();
     if (last > 1) {
       const ids = sh.getRange(2, 1, last - 1, 1).getValues();
       for (let i = 0; i < ids.length; i++) {
-        if (String(ids[i][0]) === String(b.id)) { rowIndex = i + 2; break; }
+        if (String(ids[i][0]) === String(b.id)) rowIndexes.push(i + 2);
       }
-      if (rowIndex) prev = sh.getRange(rowIndex, 1, 1, BAT_HEADERS_.length).getValues()[0];
+      if (rowIndexes.length) {
+        // Référence = la ligne la PLUS AVANCÉE du lot : un doublon figé en arrière
+        // ne doit pas servir de base et faire reculer une décision déjà prise.
+        let bestRank = -1;
+        for (let k = 0; k < rowIndexes.length; k++) {
+          const v  = sh.getRange(rowIndexes[k], 1, 1, BAT_HEADERS_.length).getValues()[0];
+          const rk = BAT_STATUS_RANK_[_batTxt_(v[4])] || 0;
+          if (rk > bestRank) { bestRank = rk; rowIndex = rowIndexes[k]; prev = v; }
+        }
+        if (rowIndexes.length > 1) {
+          _logAction_('BAT_LIGNES_EN_DOUBLE', b.createdBy || 'système',
+            b.id + ' présent ' + rowIndexes.length + ' fois (lignes ' + rowIndexes.join(', ') + ') — toutes réalignées');
+        }
+      }
     }
 
     // ── Décision du client : le cycle n'est pas réversible ─────────
@@ -2259,8 +2285,11 @@ function handleAddBat(data) {
       retPhy[0], retPhy[1], retPhy[2], retPhy[3]
     ];
 
-    if (rowIndex) sh.getRange(rowIndex, 1, 1, row.length).setValues([row]);   // mise à jour de la ligne existante
-    else          sh.appendRow(row);
+    if (rowIndexes.length) {                                    // mise à jour de la / des ligne(s) existante(s)
+      for (let k = 0; k < rowIndexes.length; k++) sh.getRange(rowIndexes[k], 1, 1, row.length).setValues([row]);
+    } else {
+      sh.appendRow(row);
+    }
 
     // La ligne fusionnée repart avec la réponse : le poste appelant adopte l'état réel
     // au lieu de continuer à afficher — et à repousser — sa copie périmée.
@@ -2276,6 +2305,13 @@ function handleAddBat(data) {
     return { ok:true, id:b.id, updated: !!rowIndex, bat: out };
   } finally {
     try { lock.releaseLock(); } catch (e) {}
+    // Arborescence Drive du dossier, HORS du verrou : c'est cinq appels Drive la
+    // premiere fois (ensuite la feuille DossiersDrive repond sans toucher Drive),
+    // et un BAT qui n'a aucun fichier doit quand meme avoir son dossier, sinon la
+    // colonne « Dossier Drive » de la vue reste vide pour lui.
+    try {
+      if (b && b.dossierId) _dossierDriveFolders_(String(b.dossierId), b.numeroDossier, '', b.createdBy || b.sentBy || b.decidedBy, false);
+    } catch (e) { /* jamais bloquant : le BAT est deja enregistre */ }
   }
 }
 
@@ -5726,14 +5762,34 @@ function handleUploadFile(data) {
     }
 
     const blob   = Utilities.newBlob(bytes, mimeType, fileName);
-    const folder = _getPOSAttachmentsFolder();
+
+    // Destination : l'arborescence du client quand l'appelant dit de quel dossier
+    // et de quelle etape il s'agit (POS_Clients/<CLIENT>/<N° commande>/<étape>),
+    // sinon le dossier à plat historique. Un échec de l'arborescence NE DOIT PAS
+    // faire perdre le fichier : on se rabat sur POS_PiecesJointes et on le signale.
+    let folder = null, folderUrl = '', warn = '';
+    const routeKind = _uploadKind_(data.kind);
+    if (data.dossierId && routeKind) {
+      const arbo = _dossierDriveFolders_(String(data.dossierId), data.numeroDossier, data.client, data.user, false);
+      if (arbo.ok) {
+        try { folder = DriveApp.getFolderById(arbo.subs[routeKind]); folderUrl = arbo.folderUrl; }
+        catch (e) {
+          // Sous-dossier supprime a la main : on reconstruit l'arborescence une fois.
+          const redo = _dossierDriveFolders_(String(data.dossierId), data.numeroDossier, data.client, data.user, true);
+          if (redo.ok) { try { folder = DriveApp.getFolderById(redo.subs[routeKind]); folderUrl = redo.folderUrl; } catch (e2) { warn = e2.message; } }
+          else warn = redo.error;
+        }
+      } else warn = arbo.error;
+    }
+    if (!folder) { folder = _getPOSAttachmentsFolder(); if (data.dossierId && routeKind && !warn) warn = 'rangé à plat'; }
+
     const file   = folder.createFile(blob);
     file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
 
     const fileId  = file.getId();
     const viewUrl = 'https://drive.google.com/file/d/' + fileId + '/view';
     const dlUrl   = 'https://drive.google.com/uc?id=' + fileId + '&export=download';
-    return { ok:true, fileId, viewUrl, dlUrl, fileName };
+    return { ok:true, fileId, viewUrl, dlUrl, fileName, folderUrl, warn };
   } catch(err) {
     return { ok:false, error: err.message };
   }
@@ -6581,4 +6637,670 @@ function _origineSource_(src) {
   if (s.indexOf('réservation') === 0 || s.indexOf('reservation') === 0) return 'reservation';
   if (s.indexOf('commande') === 0)    return 'commande';
   return '';
+}
+
+// ============================================================
+// SUIVI BAT — vue Sheets qui se met à jour seule + arborescence Drive par client
+// ============================================================
+// Deux choses distinctes, volontairement séparées :
+//
+// 1. LA VUE (feuilles « SUIVI BAT » et « SUIVI BAT - DOSSIERS »). Elle n'est PAS
+//    recopiée par le serveur : ce sont des FORMULES posées une fois, qui lisent la
+//    feuille BATs. Le POS écrit un round → la vue suit dans la seconde, sans
+//    déclencheur, sans quota, et même si le serveur ne tourne plus. `setupSuiviBat`
+//    ne fait que (re)poser ces formules ; relancer l'action est sans danger.
+//
+// 2. L'ARBORESCENCE DRIVE. POS_Clients / <CLIENT> / <N° commande> / 4 sous-dossiers.
+//    Créée à la volée au premier round d'un dossier, puis mémorisée dans la feuille
+//    `DossiersDrive` — la clé est le DossierId, JAMAIS le numéro de commande : dans
+//    la feuille BATs un même dossier porte parfois deux numéros selon le poste qui a
+//    écrit la ligne (D_CMD_Cmsymi50e768l = « CMD-470 » et « CMD-260818-151243 »).
+//    Le client et le numéro sont relus dans la feuille Dossiers, qui fait foi.
+
+const SHEET_SUIVI_BAT      = 'SUIVI BAT';
+const SHEET_SUIVI_BAT_DOSS = 'SUIVI BAT - DOSSIERS';
+const SHEET_DRIVE_MAP      = 'DossiersDrive';
+const DRIVE_MAP_HEADERS_   = ['DossierId','NumeroDossier','Client','FolderId','FolderUrl',
+                              'SimulationsId','BatId','RetoursId','FinauxId','CreePar','CreeLe'];
+const DRIVE_ROOT_CLIENTS_  = 'POS_Clients';
+// Ordre numéroté pour que Drive les affiche dans l'ordre du cycle, pas par alphabet.
+const DRIVE_SUBS_ = [
+  { key:'simulation', name:'1-Simulations',     col:6 },
+  { key:'bat',        name:'2-BAT',             col:7 },
+  { key:'retour',     name:'3-Retours',         col:8 },
+  { key:'final',      name:'4-Fichiers finaux', col:9 }
+];
+
+// ── Drive : helpers ────────────────────────────────────────
+
+// Etape d'un fichier -> cle de sous-dossier. Une valeur inconnue renvoie ''
+// (le fichier part alors dans POS_PiecesJointes) : mieux vaut un fichier a plat
+// qu'un fichier range dans une branche inventee.
+function _uploadKind_(kind) {
+  var k = String(kind || '').trim().toLowerCase();
+  if (k === 'simulation' || k === 'simu')             return 'simulation';
+  if (k === 'bat' || k === 'epreuve')                 return 'bat';
+  if (k === 'retour' || k === 'retours')              return 'retour';
+  if (k === 'final' || k === 'finaux' || k === 'fichier') return 'final';
+  return '';
+}
+
+// Drive accepte beaucoup de caractères, mais « / » dans un nom de dossier rend
+// l'arborescence illisible et les noms de clients en contiennent (39 cas sur 973 :
+// « GEFP/ AIna Andriamahefa », « Tahiry AD/SGEM »…).
+function _safeFolderName_(s) {
+  var t = String(s == null ? '' : s)
+    .replace(/[\\\/:*?"<>|\[\]]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (t.length > 90) t = t.substring(0, 90).trim();
+  return t || 'SANS NOM';
+}
+
+// getFoldersByName renvoie aussi les dossiers mis à la corbeille : un dossier
+// supprimé ferait réutiliser une poubelle au lieu d'en recréer un.
+function _folderChild_(parent, name) {
+  var it = parent.getFoldersByName(name);
+  while (it.hasNext()) {
+    var f = it.next();
+    try { if (f.isTrashed()) continue; } catch (_) {}
+    return f;
+  }
+  return parent.createFolder(name);
+}
+
+function _driveClientsRoot_() {
+  var it = DriveApp.getFoldersByName(DRIVE_ROOT_CLIENTS_);
+  while (it.hasNext()) {
+    var f = it.next();
+    try { if (f.isTrashed()) continue; } catch (_) {}
+    return f;
+  }
+  return DriveApp.createFolder(DRIVE_ROOT_CLIENTS_);
+}
+
+// Client + numéro d'un dossier, lus dans la feuille Dossiers (source de vérité).
+// Un seul balayage par exécution : la feuille fait 2 900 lignes et le rangement
+// en masse appelle cette fonction des centaines de fois.
+var _dossiersInfoCache_ = null;
+function _dossierInfo_(dossierId) {
+  var key = String(dossierId || '').trim();
+  if (!key) return null;
+  if (!_dossiersInfoCache_) {
+    _dossiersInfoCache_ = {};
+    try {
+      var sh = getSS().getSheetByName(SHEET_DOSSIERS);
+      if (sh) {
+        var last = sh.getLastRow();
+        if (last > 1) {
+          var rows = sh.getRange(2, 1, last - 1, 3).getValues();   // A=ID, B=NumeroDossier, C=Client
+          for (var i = 0; i < rows.length; i++) {
+            var id = String(rows[i][0] || '').trim();
+            if (id) _dossiersInfoCache_[id] = { numeroDossier: String(rows[i][1] || '').trim(),
+                                               client: String(rows[i][2] || '').trim() };
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  return _dossiersInfoCache_[key] || null;
+}
+
+// Ligne de la feuille DossiersDrive pour ce dossier (cache de l'arborescence).
+function _driveMapFind_(sh, dossierId) {
+  var last = sh.getLastRow();
+  if (last <= 1) return null;
+  var ids = sh.getRange(2, 1, last - 1, 1).getValues();
+  var rows = [];
+  for (var i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]).trim() === String(dossierId).trim()) rows.push(i + 2);
+  }
+  if (!rows.length) return null;
+  // Plusieurs lignes pour un même dossier : séquelle d'une double saisie d'avant le
+  // verrou. On retient TOUJOURS la première, pour que les fichiers d'un dossier ne
+  // se dispersent pas entre deux arborescences, et on le signale au journal.
+  return { row: rows[0], doublons: rows.length,
+           values: sh.getRange(rows[0], 1, 1, DRIVE_MAP_HEADERS_.length).getValues()[0] };
+}
+
+// Une ligne de la carte -> la forme que tous les appelants attendent.
+function _arboFromRow_(id, v) {
+  var subs = {};
+  DRIVE_SUBS_.forEach(function (s) { subs[s.key] = String(v[s.col - 1] || ''); });
+  _driveArboCache_[id] = { ok:true, created:false, folderId:String(v[3]),
+                           folderUrl:String(v[4] || ''), client:String(v[2] || ''),
+                           numeroDossier:String(v[1] || ''), subs:subs };
+  return _driveArboCache_[id];
+}
+
+// Arborescence d'un dossier : la crée si besoin, la renvoie toujours sous la même
+// forme. `force:true` la reconstruit (dossier Drive supprimé à la main).
+// Ne lance jamais : l'appelant doit pouvoir se rabattre sur le dossier à plat.
+//
+// Cache par exécution : le rangement en masse appelle cette fonction une fois par
+// LIGNE de BAT, soit plusieurs fois pour un dossier qui a quatre rounds. Sans cache,
+// c'étaient ~800 lectures de la feuille DossiersDrive pour une passe, assez pour
+// épuiser les 6 minutes d'Apps Script avant d'avoir déplacé grand-chose.
+var _driveArboCache_ = {};
+function _dossierDriveFolders_(dossierId, hintNumero, hintClient, user, force) {
+  var id = String(dossierId || '').trim();
+  if (!id) return { ok:false, error:'dossierId manquant' };
+  if (!force && _driveArboCache_[id]) return _driveArboCache_[id];
+
+  var ss = getSS();
+  var sh = ensureSheet(ss, SHEET_DRIVE_MAP, DRIVE_MAP_HEADERS_);
+  var found = _driveMapFind_(sh, id);
+  if (found && found.doublons > 1) {
+    _logAction_('BAT_DRIVE_MAP_DOUBLON', user || 'système',
+                id + ' : ' + found.doublons + ' lignes dans ' + SHEET_DRIVE_MAP
+                + ' — la première fait foi, les autres arborescences resteront vides');
+  }
+
+  // Chemin rapide, sans verrou : l'arborescence existe déjà, on ne crée rien. C'est
+  // le cas de l'immense majorité des appels, et il ne doit rien attendre.
+  if (found && !force && found.values[3]) return _arboFromRow_(id, found.values);
+
+  // Verrou pris SÉPARÉMENT, et seulement pour créer. Deux BAT enregistrés dans la
+  // même seconde pour un même dossier créaient chacun leur arborescence : le dossier
+  // se retrouvait avec deux jeux de sous-dossiers et la carte avec deux lignes.
+  // Ce verrou n'entoure QUE la création : l'enregistrement d'un BAT ne doit jamais
+  // dépendre de Drive, donc un verrou indisponible n'est pas une panne mais un échec
+  // doux. Les trois appelants savent se rabattre — dossier à plat pour un envoi,
+  // simple saut pour addBat, erreur listée pour le rangement — et la prochaine
+  // occasion créera ce qui manque.
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(20000); }
+  catch (e) { return { ok:false, error:'arborescence en cours de création par une autre saisie' }; }
+
+  try {
+    // Relecture APRÈS le verrou : pendant l'attente, l'autre exécution a pu créer le
+    // dossier. Sans cette relecture, le verrou ne servirait à rien — on recréerait
+    // par-dessus ce qui vient d'être fait.
+    if (!force) {
+      var again = _driveMapFind_(sh, id);
+      if (again && again.values[3]) return _arboFromRow_(id, again.values);
+      found = again || found;
+    }
+
+    var info   = _dossierInfo_(id) || {};
+    var client = _safeFolderName_(info.client || hintClient || 'SANS CLIENT');
+    var numero = _safeFolderName_(info.numeroDossier || hintNumero || id);
+
+    var root       = _driveClientsRoot_();
+    var fClient    = _folderChild_(root, client);
+    var fDossier   = _folderChild_(fClient, numero);
+    var subs = {};
+    DRIVE_SUBS_.forEach(function (s) { subs[s.key] = _folderChild_(fDossier, s.name).getId(); });
+
+    var folderId  = fDossier.getId();
+    var folderUrl = 'https://drive.google.com/drive/folders/' + folderId;
+    var row = [id, numero, client, folderId, folderUrl,
+               subs.simulation, subs.bat, subs.retour, subs.final,
+               String(user || 'système'), new Date()];
+
+    if (found) sh.getRange(found.row, 1, 1, row.length).setValues([row]);
+    else       sh.appendRow(row);
+
+    _logAction_('BAT_DRIVE_ARBO', user || 'système', client + ' / ' + numero + ' (' + id + ')');
+    _driveArboCache_[id] = { ok:true, created:true, folderId:folderId, folderUrl:folderUrl,
+                             client:client, numeroDossier:numero, subs:subs };
+    return _driveArboCache_[id];
+  } catch (e) {
+    return { ok:false, error:e.message };
+  } finally {
+    try { lock.releaseLock(); } catch (e) { /* déjà relâché ou expiré */ }
+  }
+}
+
+// Action POST : le POS demande (et crée au besoin) le dossier Drive d'un dossier
+// de production. En POST seulement — elle écrit sur Drive et dans la feuille.
+function handleGetDossierDriveFolder(data) {
+  var r = _dossierDriveFolders_(data.dossierId, data.numeroDossier, data.client, data.user, data.force === true);
+  if (!r.ok) return { ok:false, error:r.error || 'arborescence indisponible' };
+  return { ok:true, folderId:r.folderId, folderUrl:r.folderUrl, client:r.client,
+           numeroDossier:r.numeroDossier, subs:r.subs, created:r.created };
+}
+
+// ── Rangement des fichiers déjà sur Drive ──────────────────
+// Les ~800 fichiers de BAT existants sont à plat dans POS_PiecesJointes. Les
+// DÉPLACER (et non les copier) garde leur ID, donc tous les liens déjà écrits
+// dans la feuille BATs et affichés par le POS restent valides.
+//
+// Mode PLAN par défaut (`appliquer` absent ou faux) : ne touche RIEN, décrit ce
+// qui serait déplacé. Le plan ne vérifie pas les parents actuels de chaque
+// fichier (ce serait un appel Drive par fichier, soit le coût du rangement
+// lui-même) : il peut donc annoncer des déplacements déjà faits. Le mode réel,
+// lui, saute un fichier déjà au bon endroit.
+//
+// Reprend là où il s'est arrêté (curseur en ScriptProperties) : Apps Script
+// coupe à 6 minutes et il y a plusieurs centaines de fichiers à déplacer.
+function _driveIdFromUrl_(url) {
+  var s = String(url || '');
+  var m = s.match(/\/d\/([-\w]{20,})/) || s.match(/[?&]id=([-\w]{20,})/);
+  return m ? m[1] : '';
+}
+
+// Dossiers encore EN JEU, recalculés depuis la feuille — pas une liste figée, pour
+// que l'action reste juste quand les BAT avancent. Même règle que la colonne
+// « Dernier round ? » de la vue et que `_batBallState()` d'app.js :
+//   round courant = le plus récent (CreatedAt, puis version, puis DecidedAt) ;
+//   dossier terminé = ce round est un BAT (pas une simulation) et il est « valide ».
+// Une SIMULATION validée ne termine rien : elle rend la main à la PAO pour le BAT.
+function _batDossiersEnCours_(rows) {
+  var best = {};
+  for (var i = 0; i < rows.length; i++) {
+    var r   = rows[i];
+    var did = String(r[1] || '').trim();
+    if (!did) continue;
+    var cle = { cr: String(r[11] || ''), ver: Number(r[3]) || 0, de: String(r[15] || '') };
+    var b   = best[did];
+    if (!b || cle.cr > b.cle.cr
+          || (cle.cr === b.cle.cr && cle.ver > b.cle.ver)
+          || (cle.cr === b.cle.cr && cle.ver === b.cle.ver && cle.de > b.cle.de)) {
+      best[did] = { cle: cle,
+                    statut: String(r[4] || ''),
+                    kind: (String(r[17] || '').toLowerCase() === 'simulation') ? 'simulation' : 'bat' };
+    }
+  }
+  var enCours = {}, n = 0;
+  for (var id in best) {
+    var b = best[id];
+    var termine = (b.statut === 'valide' && b.kind !== 'simulation');
+    if (!termine) { enCours[id] = true; n++; }
+  }
+  return { set: enCours, nombre: n };
+}
+
+function handleRangerFichiersBat(data) {
+  var appliquer = (data.appliquer === true || data.appliquer === 'true');
+  var limite    = Math.max(1, Math.min(400, Number(data.limite) || 120));
+  var user      = String(data.user || 'système');
+  var enCoursSeul = (data.seulementEnCours === true || data.seulementEnCours === 'true');
+  var props     = PropertiesService.getScriptProperties();
+  // Curseur SÉPARÉ par périmètre : une passe « en cours » et une passe complète ne
+  // parcourent pas les mêmes lignes, un curseur commun ferait sauter des fichiers.
+  var CURSOR    = 'BAT_RANGEMENT_CURSEUR' + (enCoursSeul ? '_ENCOURS' : '');
+
+  if (data.reset === true || data.reset === 'true') props.deleteProperty(CURSOR);
+
+  var sh = getSS().getSheetByName(SHEET_BATS);
+  if (!sh) return { ok:false, error:'Feuille BATs introuvable' };
+  var last = sh.getLastRow();
+  // Une feuille vide ne prouve rien (lecture ratée, feuille renommée) : s'abstenir.
+  if (last <= 1) return { ok:false, error:'Feuille BATs vide — rien à ranger, ou lecture incomplète : vérifier avant d\'insister' };
+
+  var width = Math.min(BAT_HEADERS_.length, sh.getLastColumn());
+  var rows  = sh.getRange(2, 1, last - 1, width).getValues();
+
+  // Un seul dossier demandé : on ignore le curseur, c'est un rattrapage ciblé.
+  var only  = String(data.dossierId || '').trim();
+  var start = only ? 0 : Math.max(0, Number(props.getProperty(CURSOR)) || 0);
+
+  // Budget de TEMPS, la seule limite qui protège vraiment. Apps Script coupe à 6
+  // minutes : une passe tuée ne sauvegarde pas son curseur, donc tout le parcours
+  // est refait au prochain appel, et le client ne reçoit aucune réponse (pas de
+  // redirection, rien à lire). Le coût réel n'est pas le fichier mais la création
+  // d'une arborescence (~10 s : dossier client, dossier commande, 4 sous-dossiers),
+  // donc compter les fichiers ne dit rien du temps écoulé. On s'arrête net à 4 min
+  // 30 et on rend la main proprement, curseur enregistré.
+  var t0 = Date.now();
+  var BUDGET_MS = 270000;
+
+  // Calculé AVANT la boucle : une seule passe sur les lignes, pas une par dossier.
+  var jeu = enCoursSeul ? _batDossiersEnCours_(rows) : null;
+
+  var out = { ok:true, mode: appliquer ? 'APPLIQUE' : 'PLAN',
+              perimetre: enCoursSeul ? 'dossiers en cours seulement' : 'tous les dossiers',
+              dossiersEnCours: jeu ? jeu.nombre : null, lignesTotal: rows.length,
+              depuisLigne: start + 2, deplaces:0, dejaEnPlace:0, erreurs:[], exemples:[],
+              dossiersTouches:0, fichiersVus:0, termine:false };
+  var vusDossiers = {};
+  var i = start;
+
+  for (; i < rows.length; i++) {
+    // La limite protège du quota Drive (un appel par fichier déplacé). Le PLAN ne
+    // touche pas à Drive : il parcourt tout, sinon il annoncerait un travail plus
+    // petit qu'il n'est et donnerait une fausse idée de l'ampleur.
+    if (appliquer && out.fichiersVus >= limite) break;
+    if (appliquer && (Date.now() - t0) > BUDGET_MS) { out.arretePourTemps = true; break; }
+    var r   = rows[i];
+    var did = String(r[1] || '').trim();
+    if (!did) continue;
+    if (only && did !== only) continue;
+    if (enCoursSeul && !jeu.set[did]) continue;
+
+    var kind = (String(r[17] || '').toLowerCase() === 'simulation') ? 'simulation' : 'bat';
+
+    // Tous les fichiers du round : colonne Files (JSON) + les champs mono-fichier.
+    var urls = [];
+    if (r[16]) { try { var pf = JSON.parse(r[16]); if (Array.isArray(pf)) pf.forEach(function (f) { if (f && f.viewUrl) urls.push(f.viewUrl); }); } catch (_) {} }
+    if (r[7]) urls.push(String(r[7]));
+
+    var ids = {};
+    urls.forEach(function (u) { var fid = _driveIdFromUrl_(u); if (fid) ids[fid] = true; });
+    var fileIds = Object.keys(ids);
+    if (!fileIds.length) continue;
+
+    if (!vusDossiers[did]) { vusDossiers[did] = true; out.dossiersTouches++; }
+
+    var arbo = null;
+    if (appliquer) {
+      arbo = _dossierDriveFolders_(did, String(r[2] || ''), '', user, false);
+      if (!arbo.ok) { out.erreurs.push(did + ' : ' + arbo.error); continue; }
+    }
+
+    for (var k = 0; k < fileIds.length; k++) {
+      if (appliquer && out.fichiersVus >= limite) break;
+      out.fichiersVus++;
+      if (!appliquer) {
+        if (out.exemples.length < 20) {
+          var info = _dossierInfo_(did) || {};
+          out.exemples.push((info.client || '?') + ' / ' + (info.numeroDossier || did) + ' / '
+                            + (kind === 'simulation' ? '1-Simulations' : '2-BAT') + ' ← ' + fileIds[k]);
+        }
+        continue;
+      }
+      try {
+        var target = DriveApp.getFolderById(arbo.subs[kind]);
+        var file   = DriveApp.getFileById(fileIds[k]);
+        var deja   = false;
+        var par    = file.getParents();
+        while (par.hasNext()) { if (par.next().getId() === arbo.subs[kind]) { deja = true; break; } }
+        if (deja) { out.dejaEnPlace++; continue; }
+        file.moveTo(target);
+        out.deplaces++;
+      } catch (e) {
+        if (out.erreurs.length < 30) out.erreurs.push(fileIds[k] + ' : ' + e.message);
+      }
+    }
+  }
+
+  if (!appliquer) {
+    out.avertissement = 'PLAN : rien n\'a été touché. Le plan ne vérifie pas où se trouve '
+      + 'déjà chaque fichier (ce serait un appel Drive par fichier, soit le coût du '
+      + 'rangement lui-même) : il peut donc annoncer des déplacements déjà faits. '
+      + 'L\'application, elle, saute un fichier déjà au bon endroit.';
+    out.limiteParPasse = limite;
+  }
+  out.jusquaLigne = i + 1;
+  out.termine     = (i >= rows.length);
+  out.secondes    = Math.round((Date.now() - t0) / 1000);
+  // ⚠️ Le curseur ne bouge QUE sur une application réelle. Le faire avancer en mode
+  // PLAN ferait démarrer l'application d'après au milieu de la feuille : des fichiers
+  // ne seraient jamais rangés, sans que rien ne le signale.
+  if (!only && appliquer) {
+    if (out.termine) props.deleteProperty(CURSOR);
+    else props.setProperty(CURSOR, String(i));
+  }
+  if (appliquer) {
+    _logAction_('BAT_DRIVE_RANGEMENT', user,
+      out.deplaces + ' déplacés, ' + out.dejaEnPlace + ' déjà en place, lignes ' + out.depuisLigne + '→' + out.jusquaLigne
+      + (out.termine ? ' (terminé)' : ' (à relancer)'));
+  }
+  return out;
+}
+
+// ── La vue : deux feuilles de formules ─────────────────────
+
+// ⚠️ SÉPARATEUR D'ARGUMENTS — la leçon du 2026-12-15.
+// `setFormula` enregistre la chaîne TELLE QUELLE ; c'est le CLASSEUR qui la relit
+// selon sa langue. Le classeur POS est en `fr_FR` : une formule écrite avec des
+// virgules y renvoie `#ERROR!` sur TOUTES les cellules, même
+// `=ARRAYFORMULA(IF(BATs!A2:A="","",BATs!D2:D))`. Croire la règle « GAS écrit
+// toujours en en-US » a coûté une pose de feuilles entièrement en erreur.
+// On SONDE donc le classeur au lieu de parier, et on adapte.
+//
+// Les formules ci-dessous s'écrivent en virgules (notation canonique, lisible) et
+// sont converties à la volée. Deux règles pour qui ajoute une colonne :
+//   1. `_fSepApply_` ne touche pas aux virgules situées DANS une chaîne — rien à
+//      échapper à la main.
+//   2. **Pas de littéral de tableau `{a,b}`** : son séparateur de COLONNES vaut
+//      `,` en en-US mais `\` en fr_FR, et `;` y désigne les LIGNES — la conversion
+//      le casserait silencieusement. Utiliser une plage contiguë (VLOOKUP sur
+//      A:C plutôt que {A:A,C:C}) ou CHOOSECOLS / HSTACK.
+// 1 -> A, 19 -> S. Les formules de liens pointent sur la dernière colonne du bloc ;
+// l'écrire en dur se serait tu le jour où une colonne s'ajoute.
+function _colLettre_(n) {
+  var l = '';
+  while (n > 0) { var r = (n - 1) % 26; l = String.fromCharCode(65 + r) + l; n = Math.floor((n - 1) / 26); }
+  return l;
+}
+
+function _fSepProbe_(sh) {
+  try {
+    // `=SUM(1,2)` discrimine sans dépendre d'un texte d'erreur : en-US → 3 ;
+    // ailleurs « 1,2 » est lu comme le nombre 1,2 et la somme vaut 1,2.
+    var cell = sh.getRange(1, 26);               // Z1, hors du tableau (20 colonnes)
+    cell.setFormula('=SUM(1,2)');
+    SpreadsheetApp.flush();
+    var v = cell.getValue();
+    cell.clearContent();
+    return (v === 3) ? ',' : ';';
+  } catch (e) { return ';'; }                    // dans le doute, la langue du classeur
+}
+
+function _fSepApply_(formula, sep) {
+  if (sep === ',') return formula;
+  var out = '', inStr = false;
+  for (var i = 0; i < formula.length; i++) {
+    var ch = formula.charAt(i);
+    if (ch === '"') inStr = !inStr;
+    out += (ch === ',' && !inStr) ? sep : ch;
+  }
+  return out;
+}
+
+// « 2026-08-17T12:57:50.712Z » → date/heure locale (UTC+3, Madagascar ne change
+// pas d'heure). Construite par DATE(année;mois;jour) et non par DATEVALUE : une
+// chaîne relue selon la langue du classeur pourrait donner un autre mois.
+function _fBatIso_(col) {
+  return 'MAP(' + SHEET_BATS + '!' + col + '2:' + col + ',LAMBDA(x,IF(x="","",'
+       + 'IFERROR(DATE(LEFT(x,4),MID(x,6,2),MID(x,9,2))+IFERROR(TIMEVALUE(MID(x,12,8)),0)+3/24,""))))';
+}
+function _fBatCol_(col) {
+  return 'ARRAYFORMULA(IF(' + SHEET_BATS + '!A2:A="","",' + SHEET_BATS + '!' + col + '2:' + col + '))';
+}
+
+function handleSetupSuiviBat(data) {
+  var user = String((data && data.user) || 'système');
+  var ss   = getSS();
+
+  // La feuille de correspondance Drive doit exister : la colonne « Dossier Drive »
+  // de la vue la lit, et une référence à une feuille absente casse TOUTE la formule.
+  ensureSheet(ss, SHEET_DRIVE_MAP, DRIVE_MAP_HEADERS_);
+  if (!ss.getSheetByName(SHEET_BATS)) return { ok:false, error:'Feuille BATs introuvable' };
+
+  var B = SHEET_BATS;
+
+  // ── Feuille 1 : une ligne par round ──────────────────────
+  var cols = [
+    // Mois lu directement dans la chaîne ISO (aaaa-mm-jj…) : pas de conversion en
+    // date, donc rien qui dépende de la langue. CHOOSE plutôt que TEXT(…;"mmmm") :
+    // les codes de format de TEXT sont traduits selon la langue du classeur
+    // (« aaaa » en français), un piège de la même famille que les séparateurs.
+    ['Mois',                 'MAP(' + B + '!L2:L,LAMBDA(x,IF(x="","",IFERROR('
+                              + 'CHOOSE(VALUE(MID(x,6,2)),"janvier","février","mars","avril","mai","juin",'
+                              + '"juillet","août","septembre","octobre","novembre","décembre")&" "&LEFT(x,4),""))))', '@', 130],
+    ['Créé le',              _fBatIso_('L'),                     'dd/mm/yyyy hh:mm', 130],
+    // Dossiers : A=ID, B=NumeroDossier, C=Client — trois colonnes CONTIGUËS, donc
+    // VLOOKUP sur A:C et aucun littéral de tableau (cf. la note sur les séparateurs).
+    // Le numéro de la feuille Dossiers prime sur celui porté par la ligne BAT : les
+    // deux divergent (D_CMD_Cmsn2xn9a3gz6 = « CMD-260810-131926 » côté dossier,
+    // « CMD-260810-131900 » côté BAT).
+    ['N° commande',          'ARRAYFORMULA(IF(' + B + '!A2:A="","",IFERROR(VLOOKUP(' + B + '!B2:B,Dossiers!$A$2:$C,2,FALSE),' + B + '!C2:C)))', '@', 150],
+    ['Client',               'ARRAYFORMULA(IF(' + B + '!A2:A="","",IFERROR(VLOOKUP(' + B + '!B2:B,Dossiers!$A$2:$C,3,FALSE),"— dossier introuvable —")))', '@', 200],
+    ['Type',                 'ARRAYFORMULA(IF(' + B + '!A2:A="","",IF(LOWER(' + B + '!R2:R)="simulation","Simulation","BAT")))', '@', 90],
+    ['Version',              _fBatCol_('D'),                     '0', 70],
+    ['Statut',               'ARRAYFORMULA(IF(' + B + '!A2:A="","",IFS(' + B + '!E2:E="a_envoyer","À envoyer au client",'
+                              + B + '!E2:E="envoye_client","Envoyé au client",' + B + '!E2:E="valide","Validé",'
+                              + B + '!E2:E="retour","Retours demandés",TRUE,' + B + '!E2:E)))', '@', 150],
+    // « À qui la balle » reproduit _batBallState() d'app.js : une simulation VALIDÉE
+    // ne clôt rien, elle rend la main à la PAO pour préparer le BAT.
+    ['Qui a la balle',       'ARRAYFORMULA(IF(' + B + '!A2:A="","",IFS(' + B + '!E2:E="a_envoyer","Commercial",'
+                              + B + '!E2:E="envoye_client","Client",' + B + '!E2:E="retour","PAO (retours à traiter)",'
+                              + '(' + B + '!E2:E="valide")*(LOWER(' + B + '!R2:R)="simulation")=1,"PAO (BAT à préparer)",'
+                              + B + '!E2:E="valide","— terminé",TRUE,"")))', '@', 170],
+    // Jours d'attente comptés depuis l'événement qui a passé la balle, pas depuis
+    // la création du round : un BAT envoyé il y a 2 jours sur un round vieux d'un
+    // mois attend 2 jours, pas 30.
+    ['Jours d\'attente',     'MAP(' + B + '!E2:E,' + B + '!R2:R,' + B + '!L2:L,' + B + '!N2:N,' + B + '!P2:P,'
+                              + 'LAMBDA(st,kd,cr,se,de,IF(st="","",LET(iso,IFS(st="a_envoyer",cr,st="envoye_client",se,'
+                              + 'st="retour",de,st="valide",IF(LOWER(kd)="simulation",de,""),TRUE,""),'
+                              + 'IF(iso="","",IFERROR(INT(TODAY()-DATE(LEFT(iso,4),MID(iso,6,2),MID(iso,9,2))),""))))))', '0', 110],
+    ['Retours du client',    _fBatCol_('F'),                     '@', 320],
+    ['Préparé par (PAO)',    _fBatCol_('K'),                     '@', 120],
+    ['Envoyé le',            _fBatIso_('N'),                     'dd/mm/yyyy hh:mm', 130],
+    ['Envoyé par',           _fBatCol_('M'),                     '@', 110],
+    ['Décidé le',            _fBatIso_('P'),                     'dd/mm/yyyy hh:mm', 130],
+    ['Décidé par',           _fBatCol_('O'),                     '@', 110],
+    ['Papier revenu le',     _fBatIso_('S'),                     'dd/mm/yyyy hh:mm', 130],
+    ['Modifs sur le papier', _fBatCol_('V'),                     '@', 260],
+    // Marqueur du round le plus récent du dossier : c'est lui qui alimente la
+    // seconde feuille. Trois départages successifs, dans cet ordre — aucun n'est
+    // décoratif, le troisième a été ajouté après mesure sur les données réelles :
+    //   1. aucun round du même dossier créé APRÈS celui-ci (CreatedAt, col L) ;
+    //   2. à CreatedAt égal, aucun de version supérieure (col D) ;
+    //   3. à version égale, aucun décidé plus tard (DecidedAt, col P).
+    // Le 3 règle le cas d'une ligne EN DOUBLE pour un même ID de BAT : la feuille
+    // en porte au moins une (BATmx2vsm53d7fa, dossier D_CMD_Cmwyon5p51s6j, relevé
+    // le 2026-12-15), car handleAddBat ne réécrivait que la PREMIÈRE ligne trouvée
+    // et laissait l'autre figée sur « à envoyer » alors que le BAT était validé.
+    // Sans ce départage, le dossier sortait DEUX fois, avec deux états contraires.
+    // `P="" ` est testé à part : le critère ">"&"" ne compte rien dans Sheets, le
+    // fantôme passait donc le test.
+    ['Dernier round ?',      'ARRAYFORMULA(IF(' + B + '!A2:A="","",IF('
+                              + '(COUNTIFS(' + B + '!$B$2:$B,' + B + '!B2:B,' + B + '!$L$2:$L,">"&' + B + '!L2:L)=0)'
+                              + '*(COUNTIFS(' + B + '!$B$2:$B,' + B + '!B2:B,' + B + '!$L$2:$L,' + B + '!L2:L,' + B + '!$D$2:$D,">"&' + B + '!D2:D)=0)'
+                              + '*IF(' + B + '!P2:P="",'
+                              +   'COUNTIFS(' + B + '!$B$2:$B,' + B + '!B2:B,' + B + '!$L$2:$L,' + B + '!L2:L,' + B + '!$D$2:$D,' + B + '!D2:D,' + B + '!$P$2:$P,"<>")=0,'
+                              +   'COUNTIFS(' + B + '!$B$2:$B,' + B + '!B2:B,' + B + '!$L$2:$L,' + B + '!L2:L,' + B + '!$D$2:$D,' + B + '!D2:D,' + B + '!$P$2:$P,">"&' + B + '!P2:P)=0)'
+                              + '=1,"OUI","")))', '@', 110],
+    ['ID BAT',               _fBatCol_('A'),                     '@', 150],
+
+    // ⚠️ CES DEUX COLONNES RESTENT HORS DU BLOC TRIÉ, et c'est mesuré, pas supposé :
+    //   ARRAYFORMULA(…HYPERLINK…)          → lien conservé
+    //   SORT(ARRAYFORMULA(…HYPERLINK…))    → lien conservé
+    //   HSTACK(ARRAYFORMULA(…HYPERLINK…))  → LIEN PERDU, il ne reste que « Ouvrir »
+    // C'est HSTACK qui jette le lien, ni le tri ni le filtre. Passées dans le bloc,
+    // les deux colonnes devenaient du texte mort. Elles sont donc calculées à part,
+    // par un VLOOKUP sur la colonne « ID BAT » du bloc une fois TRIÉ : le HYPERLINK
+    // est alors évalué cellule par cellule, le lien vit dans la cellule, et la
+    // feuille 2 le transporte (FILTER et CHOOSECOLS sur des cellules le gardent).
+    // `apres:true` = posée après le bloc, pas assemblée dedans.
+    ['Fichier',              '', '@', 90,  true],
+    ['Dossier Drive',        '', '@', 110, true]
+  ];
+
+  var sh1 = ss.getSheetByName(SHEET_SUIVI_BAT) || ss.insertSheet(SHEET_SUIVI_BAT);
+  sh1.clear();
+  try { sh1.setFrozenRows(0); } catch (_) {}
+  // Quel séparateur ce classeur comprend-il ? Sondé une fois, sur la feuille même.
+  var sep = _fSepProbe_(sh1);
+  sh1.getRange(1, 1, 1, cols.length).setValues([cols.map(function (c) { return c[0]; })]);
+
+  // UN SEUL bloc, et non plus une formule par colonne : on ne peut pas trier des
+  // colonnes indépendantes, chacune restant alignée sur sa ligne de « BATs ».
+  // HSTACK les assemble sans littéral de tableau (un `{a,b}` ne survivrait pas au
+  // changement de séparateur). FILTER retire les lignes vides AVANT le tri, sinon
+  // leur cellule vide — du TEXTE — passerait en tête en ordre décroissant.
+  // La clé de tri est la chaîne ISO BRUTE de « BATs », pas la date affichée :
+  // « 2026-12-15T… » se trie alphabétiquement dans l'ordre chronologique, et une
+  // chaîne vide finit en queue plutôt qu'en tête. Trier sur la date convertie
+  // aurait remonté en premier toute ligne dont l'horodatage est illisible.
+  var dansBloc = cols.filter(function (c) { return !c[4]; });
+  var hstack = 'HSTACK(' + dansBloc.map(function (c) { return c[1]; }).join(',') + ')';
+  sh1.getRange(2, 1).setFormula(_fSepApply_(
+    '=IFERROR(SORT(FILTER(' + hstack + ',' + B + '!A2:A<>""),'
+    + 'FILTER(' + B + '!L2:L,' + B + '!A2:A<>""),FALSE),"Aucun BAT")', sep));
+
+  // Les colonnes de liens, posées APRÈS le bloc et indexées sur sa dernière colonne
+  // (« ID BAT »). La lettre est calculée, jamais écrite en dur : ajouter une colonne
+  // au bloc déplacerait la clé sans prévenir.
+  var colId = _colLettre_(dansBloc.length);              // ID BAT, fin du bloc
+  var liens = [
+    // BATs : A=id … H=url du fichier → VLOOKUP sur A:H, 8ᵉ colonne.
+    'ARRAYFORMULA(IF($' + colId + '$2:$' + colId + '="","",IFERROR('
+      + 'IF(VLOOKUP($' + colId + '$2:$' + colId + ',' + B + '!$A$2:$H,8,FALSE)="","",'
+      + 'HYPERLINK(VLOOKUP($' + colId + '$2:$' + colId + ',' + B + '!$A$2:$H,8,FALSE),"Ouvrir")),"")))',
+    // ID BAT → DossierId (BATs!B) → FolderUrl (DossiersDrive!E).
+    'ARRAYFORMULA(IF($' + colId + '$2:$' + colId + '="","",IFERROR(HYPERLINK(VLOOKUP('
+      + 'VLOOKUP($' + colId + '$2:$' + colId + ',' + B + '!$A$2:$B,2,FALSE),'
+      + SHEET_DRIVE_MAP + '!$A$2:$E,5,FALSE),"Ouvrir"),"")))'
+  ];
+  for (var L = 0; L < liens.length; L++) {
+    sh1.getRange(2, dansBloc.length + 1 + L).setFormula(_fSepApply_('=' + liens[L], sep));
+  }
+
+  for (var c = 0; c < cols.length; c++) {
+    sh1.getRange(2, c + 1, sh1.getMaxRows() - 1, 1).setNumberFormat(cols[c][2]);
+    sh1.setColumnWidth(c + 1, cols[c][3]);
+  }
+  sh1.getRange(1, 1, 1, cols.length)
+     .setBackground('#1a4a3a').setFontColor('#ffffff').setFontWeight('bold').setVerticalAlignment('middle');
+  sh1.setRowHeight(1, 34);
+  sh1.setFrozenRows(1);
+  sh1.setFrozenColumns(4);                                      // Mois, Créé le, N°, Client
+  sh1.getRange(2, 10, sh1.getMaxRows() - 1, 1).setWrap(true);   // Retours du client
+  sh1.getRange(2, 17, sh1.getMaxRows() - 1, 1).setWrap(true);   // Modifs sur le papier
+
+  // ── Feuille 2 : une ligne par DOSSIER, état courant ──────
+  // Un seul FILTER sur la feuille 1 : les colonnes gardent leur type (QUERY, lui,
+  // devine un type par colonne et vide les nombres d'une colonne jugée texte).
+  var sh2 = ss.getSheetByName(SHEET_SUIVI_BAT_DOSS) || ss.insertSheet(SHEET_SUIVI_BAT_DOSS);
+  sh2.clear();
+  try { sh2.setFrozenRows(0); } catch (_) {}
+  var head2 = ['Mois','N° commande','Client','Type','Version','Statut','Qui a la balle','Jours d\'attente',
+               'Retours du client','Préparé par (PAO)','Décidé le','Décidé par','Fichier','Dossier Drive'];
+  sh2.getRange(1, 1, 1, head2.length).setValues([head2]);
+  var S = "'" + SHEET_SUIVI_BAT + "'";
+  // AUCUN tri ici : FILTER conserve l'ordre de sa source, et « SUIVI BAT » est déjà
+  // trié par mois décroissant. Retrier aurait rouvert le piège du tri sur une
+  // colonne mixte — en ordre décroissant, une cellule vide est du TEXTE et passe
+  // avant les nombres, ce qui remontait jadis les dossiers terminés en tête.
+  // UNIQUE : filet pour deux lignes RIGOUREUSEMENT identiques (même round écrit
+  // deux fois), que les départages de la colonne « Dernier round ? » ne tranchent pas.
+  // CHOOSECOLS plutôt qu'un littéral de tableau, qui ne survivrait pas au changement
+  // de séparateur. Colonnes reprises de « SUIVI BAT » : A (1) = Mois, puis C..K
+  // (3-11), N,O (14,15), et les deux liens T,U (20,21) — ces derniers sont posés
+  // hors du bloc trié pour rester cliquables. Le marqueur « Dernier round ? » est
+  // en R (18), dernière colonne utile du bloc avant « ID BAT » (S).
+  sh2.getRange(2, 1).setFormula(_fSepApply_(
+    '=IFERROR(UNIQUE(FILTER(CHOOSECOLS(' + S + '!A2:U,1,3,4,5,6,7,8,9,10,11,14,15,20,21),'
+    + S + '!R2:R="OUI")),"Aucun BAT")', sep
+  ));
+  sh2.getRange(1, 1, 1, head2.length)
+     .setBackground('#1a4a3a').setFontColor('#ffffff').setFontWeight('bold').setVerticalAlignment('middle');
+  sh2.setRowHeight(1, 34);
+  sh2.setFrozenRows(1);
+  [130,150,200,90,70,150,170,110,320,120,130,110,90,110].forEach(function (w, idx) { sh2.setColumnWidth(idx + 1, w); });
+  sh2.getRange(2, 5,  sh2.getMaxRows() - 1, 1).setNumberFormat('0');                   // Version
+  sh2.getRange(2, 8,  sh2.getMaxRows() - 1, 1).setNumberFormat('0');                   // Jours d'attente
+  sh2.getRange(2, 11, sh2.getMaxRows() - 1, 1).setNumberFormat('dd/mm/yyyy hh:mm');    // Décidé le
+  sh2.getRange(2, 9,  sh2.getMaxRows() - 1, 1).setWrap(true);                          // Retours du client
+  sh2.setFrozenColumns(2);                                                             // Mois, N° commande
+
+  // Compteurs « à qui la balle », posés à côté du tableau (14 colonnes) pour ne
+  // pas être écrasés par son expansion.
+  sh2.getRange(1, 16, 1, 2).setValues([['En attente de', 'Dossiers']])
+     .setBackground('#e8834a').setFontColor('#ffffff').setFontWeight('bold');
+  var kpi = [
+    ['Commercial — à envoyer',  'Commercial'],
+    ['Client — sans réponse',   'Client'],
+    ['PAO — retours à traiter', 'PAO (retours à traiter)'],
+    ['PAO — BAT à préparer',    'PAO (BAT à préparer)'],
+    ['Terminés (validés)',      '— terminé']
+  ];
+  for (var q = 0; q < kpi.length; q++) {
+    sh2.getRange(2 + q, 16).setValue(kpi[q][0]);
+    // G et non plus F : « Qui a la balle » a reculé d'une colonne avec l'ajout du mois.
+    sh2.getRange(2 + q, 17).setFormula(_fSepApply_('=COUNTIF(G2:G,"' + kpi[q][1] + '")', sep));
+  }
+  sh2.setColumnWidth(16, 190); sh2.setColumnWidth(17, 80);
+
+  _logAction_('SUIVI_BAT_SETUP', user, 'feuilles « ' + SHEET_SUIVI_BAT + ' » et « ' + SHEET_SUIVI_BAT_DOSS
+    + ' » (re)posées — séparateur « ' + sep + ' », langue du classeur ' + (ss.getSpreadsheetLocale() || '?'));
+  return { ok:true, separateur: sep, langue: (ss.getSpreadsheetLocale() || ''),
+           feuilles: [SHEET_SUIVI_BAT, SHEET_SUIVI_BAT_DOSS, SHEET_DRIVE_MAP],
+           url: ss.getUrl() + '#gid=' + sh2.getSheetId(),
+           message: 'Vue BAT posée : elle suit la feuille BATs par formules, sans déclencheur.' };
 }

@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '262 · 2026-12-12';
+const APP_VERSION = '263 · 2026-12-15';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -16914,7 +16914,13 @@ async function _uploadBatFiles(batId){
       if (!f.upName) f.upName = `${tag}-${b.dossierId}-${Date.now()}-${i + 1}.${ext}`;
       let ok = false, refus = '', why = '';
       try {
-        const r = await apiCall({ action:'uploadFile', fileName:f.upName, mimeType:f.type || 'application/octet-stream', base64Data:f.data });
+        // dossierId + kind : le serveur range le fichier dans
+        // POS_Clients/<CLIENT>/<N° commande>/1-Simulations ou /2-BAT au lieu du
+        // dossier à plat. Le client et le numéro ne sont que des indices : le
+        // serveur les relit dans la feuille Dossiers, qui fait foi.
+        const r = await apiCall({ action:'uploadFile', fileName:f.upName, mimeType:f.type || 'application/octet-stream', base64Data:f.data,
+                                  dossierId:b.dossierId, kind:_batKind(b), numeroDossier:b.numeroDossier || '',
+                                  client:(dossiers.find(x => x.id === b.dossierId) || {}).client || '', user:_myOpLabel() });
         if (r && r.ok) { done.push({ name:f.name, viewUrl:r.viewUrl || '', dlUrl:r.dlUrl || '', type:f.type || '' }); ok = true; }
         // Le serveur a REPONDU et a refusé (type interdit, trop lourd…) : réessayer
         // est inutile. Avant, ce fichier restait « en attente » indéfiniment et
@@ -17057,6 +17063,31 @@ function batReturn(batId){
   _refreshBatUi(b.dossierId);
 }
 
+// ── Dossier Drive du dossier de production ─────────────────
+// POS_Clients/<CLIENT>/<N° commande>/{1-Simulations, 2-BAT, 3-Retours, 4-Fichiers finaux}.
+// Le serveur le crée s'il n'existe pas encore, d'où un appel plutôt qu'une URL
+// construite ici. L'onglet est ouvert AVANT l'appel : un window.open après un
+// await est bloqué comme une pop-up sur la plupart des navigateurs.
+const _batDriveUrlCache = {};
+async function batOpenDriveFolder(dossierId){
+  const d   = dossiers.find(x => x.id === dossierId) || selectedDossier;
+  const hit = _batDriveUrlCache[dossierId];
+  if (hit) { window.open(hit, '_blank'); return; }
+  const w = window.open('', '_blank');
+  showToast('Ouverture du dossier Drive…');
+  const r = await apiCall({ action:'getDossierDriveFolder', dossierId,
+                            numeroDossier:(d && d.numeroDossier) || '', client:(d && d.client) || '',
+                            user:_myOpLabel() });
+  if (r && r.ok && r.folderUrl) {
+    _batDriveUrlCache[dossierId] = r.folderUrl;
+    if (w) w.location = r.folderUrl;
+    else showToast('Dossier prêt — autorisez les fenêtres pop-up puis réessayez', 'error');
+  } else {
+    if (w) w.close();
+    showToast((r && r.error) ? ('Dossier Drive indisponible : ' + r.error) : 'Dossier Drive injoignable — réessayez', 'error');
+  }
+}
+
 function _refreshBatUi(dossierId){
   const el = document.getElementById('batSection_' + dossierId);
   const d  = dossiers.find(x => x.id === dossierId) || selectedDossier;
@@ -17190,6 +17221,8 @@ function _batSectionInner(d){
     <div class="bat-head">
       <span class="bat-title">Épreuves — Simulation puis BAT</span>
       ${ball}
+      <button class="bat-btn bat-btn--drive" onclick="batOpenDriveFolder('${d.id}')"
+              title="Simulations, BAT, retours et fichiers finaux de ce dossier sur Drive">Dossier Drive ↗</button>
     </div>
     ${stepper}
     <div class="bat-actions">${actions}</div>
