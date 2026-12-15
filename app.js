@@ -8192,7 +8192,7 @@ function _cmdFilterRows(rows) {
   //
   // Les filtres commercial et mode, eux, RESTENT appliqués : ils ne sont pas
   // l'état par défaut de la page, on les a choisis à la main.
-  const cherche = !!_cmdNorm(_cmdSearch);
+  const cherche = !!_rechNorm(_cmdSearch);
   let out = cherche ? rows.slice() : rows.filter(r => _cmdBucketMatch(r, _cmdFilter));
   if (_cmdCaissier !== 'TOUS') out = out.filter(r => _sameOp(r.commercial, _cmdCaissier) || _sameOp(r.c.caissier, _cmdCaissier));
   if (_cmdMode !== 'TOUS')     out = out.filter(r => r.mode === _cmdMode);
@@ -8203,17 +8203,29 @@ function _cmdFilterRows(rows) {
 // Normalise pour la recherche : minuscules, accents retirés, ponctuation
 // ramenée à des espaces. Un nom malgache saisi sans ses accents doit trouver
 // celui qui en porte, et « M.DUPONT » doit valoir « M DUPONT ».
-function _cmdNorm(s) {
+// ── RECHERCHE PAR MOTS, PARTAGÉE PAR LES PAGES ─────────────────────
+// Écrite d'abord pour les Commandes, puis reprise telle quelle par le Suivi :
+// les deux pages recevaient la même plainte (« la commande n'est pas là »)
+// pour les deux mêmes raisons — la frappe et la file affichée. Une seule
+// implémentation, pour qu'une règle ajoutée d'un côté serve aussi de l'autre.
+//
+// Normalise pour la recherche : minuscules, accents retirés, ponctuation
+// ramenée à des espaces. Un nom malgache saisi sans ses accents doit trouver
+// celui qui en porte, et « M.DUPONT » doit valoir « M DUPONT ».
+function _rechNorm(s) {
   return String(s == null ? '' : s)
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
 // Civilités : l'opérateur les tape, la fiche ne les porte pas toujours.
-const _CMD_CIVILITES = { mr:1, m:1, mme:1, mlle:1, monsieur:1, madame:1,
-                         mademoiselle:1, dr:1, docteur:1, me:1, maitre:1 };
+const _RECH_CIVILITES = { mr:1, m:1, mme:1, mlle:1, monsieur:1, madame:1,
+                          mademoiselle:1, dr:1, docteur:1, me:1, maitre:1 };
 
-// LA RECHERCHE EXIGEAIT UNE SOUS-CHAÎNE CONTIGUËE, et c'est ce qui la faisait
+// En dessous de cette longueur, pas de tolérance : voir _rechercheMots.
+const _RECH_FLOU_MIN = 5;
+
+// LA RECHERCHE EXIGEAIT UNE SOUS-CHAÎNE CONTIGUË, et c'est ce qui la faisait
 // échouer. Signalé depuis la boutique : « Mr Tahora » ne ramenait rien. Le
 // client est enregistré « Nayer Tahora » — prénom puis nom, sans civilité —
 // donc la chaîne « mr tahora » n'existe nulle part, alors que « tahora » seul
@@ -8221,19 +8233,22 @@ const _CMD_CIVILITES = { mr:1, m:1, mme:1, mlle:1, monsieur:1, madame:1,
 // Mlle 2) : le réflexe de l'opérateur est juste, il marchait pour 27 clients
 // et échouait pour celui-là.
 //
-// Désormais : chaque MOT tapé doit se retrouver, dans n'importe quel ordre.
+// Donc : chaque MOT tapé doit se retrouver, dans n'importe quel ordre.
 // « tahora nayer » trouve autant que « nayer tahora ». Les civilités sont
 // écartées du critère — sauf si on ne tape QUE cela, auquel cas elles
 // redeviennent le critère et ramènent les fiches qui les portent.
-function _cmdChercher(rows, requete) {
-  const q = _cmdNorm(requete);
+//
+// `foinDe(r)` rend la botte de foin normalisée d'une ligne, `motsDe(r)` ses
+// mots : chaque page dit ainsi où chercher, et met son résultat en cache.
+function _rechercheMots(rows, requete, foinDe, motsDe) {
+  const q = _rechNorm(requete);
   if (!q) return rows;
   const mots   = q.split(' ').filter(Boolean);
-  const utiles = mots.filter(m => !_CMD_CIVILITES[m]);
+  const utiles = mots.filter(m => !_RECH_CIVILITES[m]);
   const cles   = utiles.length ? utiles : mots;
 
   const exact = rows.filter(r => {
-    const foin = _cmdFoin(r);
+    const foin = foinDe(r);
     for (let i = 0; i < cles.length; i++) if (foin.indexOf(cles[i]) < 0) return false;
     return true;
   });
@@ -8252,31 +8267,22 @@ function _cmdChercher(rows, requete) {
   // Pourquoi cinq lettres : à une lettre près, un mot court ramène n'importe
   // quoi (« rina » vaudrait « rita », « lina », « rine »…). En dessous du
   // seuil, le mot garde l'exigence de sous-chaîne.
-  if (!cles.some(m => m.length >= _CMD_FLOU_MIN)) return exact;
+  if (!cles.some(m => m.length >= _RECH_FLOU_MIN)) return exact;
   return rows.filter(r => {
-    const foin = _cmdFoin(r);
-    const sac  = r._mots || (r._mots = foin.split(' ').filter(Boolean));
+    const foin = foinDe(r);
+    const sac  = motsDe(r);
     for (let i = 0; i < cles.length; i++) {
       const c = cles[i];
-      if (foin.indexOf(c) >= 0) continue;                               // exact
-      if (c.length >= _CMD_FLOU_MIN && _cmdProche(c, sac)) continue;    // à une lettre
+      if (foin.indexOf(c) >= 0) continue;                                // exact
+      if (c.length >= _RECH_FLOU_MIN && _rechProche(c, sac)) continue;   // à une lettre
       return false;
     }
     return true;
   });
 }
 
-// La botte de foin d'une ligne, normalisée une seule fois par rendu.
-function _cmdFoin(r) {
-  return r._foin || (r._foin =
-    _cmdNorm(r.client + ' ' + r.contact + ' ' + r.produit + ' ' + r.ref + ' ' + (r.numeroDossier || '')));
-}
-
-// En dessous de cette longueur, pas de tolérance : voir _cmdChercher.
-const _CMD_FLOU_MIN = 5;
-
-function _cmdProche(mot, sac) {
-  for (let i = 0; i < sac.length; i++) if (_cmdUneLettre(mot, sac[i])) return true;
+function _rechProche(mot, sac) {
+  for (let i = 0; i < sac.length; i++) if (_rechUneLettre(mot, sac[i])) return true;
   return false;
 }
 
@@ -8286,9 +8292,9 @@ function _cmdProche(mot, sac) {
 // c'est une lettre en moins ; « preniumtia », une inversion.
 //
 // Écrit en parcours direct plutôt qu'en matrice de Levenshtein : la distance
-// cherchée vaut 1, donc un seul écart autorisé suffit à trancher, et la page repasse tous les mots de 1 148
-// commandes à chaque frappe.
-function _cmdUneLettre(a, b) {
+// cherchée vaut 1, donc un seul écart autorisé suffit à trancher, et la page
+// repasse tous les mots de 1 148 commandes à chaque frappe.
+function _rechUneLettre(a, b) {
   if (a === b) return true;
   const la = a.length, lb = b.length;
   if (Math.abs(la - lb) > 1) return false;
@@ -8304,6 +8310,19 @@ function _cmdUneLettre(a, b) {
   const ct = la > lb ? b : a;   // la plus courte
   while (i < ct.length && lg[i] === ct[i]) i++;
   return lg.slice(i + 1) === ct.slice(i);                                // une lettre en trop
+}
+
+// ── Page Commandes : où chercher dans une ligne ────────────────────
+// Normalisé une seule fois par ligne et par rendu.
+function _cmdFoin(r) {
+  return r._foin || (r._foin =
+    _rechNorm(r.client + ' ' + r.contact + ' ' + r.produit + ' ' + r.ref + ' ' + (r.numeroDossier || '')));
+}
+function _cmdMots(r) {
+  return r._mots || (r._mots = _cmdFoin(r).split(' ').filter(Boolean));
+}
+function _cmdChercher(rows, requete) {
+  return _rechercheMots(rows, requete, _cmdFoin, _cmdMots);
 }
 
 function _cmdSortRows(rows) {
@@ -8345,7 +8364,7 @@ function renderCmdCockpit() {
 // si un filtre commercial ou mode est posé, il peut encore cacher la commande
 // cherchée : autant le nommer plutôt que de laisser croire à une absence.
 function _cmdSearchHint() {
-  const cherche = !!_cmdNorm(_cmdSearch);
+  const cherche = !!_rechNorm(_cmdSearch);
   const etroit  = [];
   if (_cmdCaissier !== 'TOUS') etroit.push(_cmdCaissier);
   if (_cmdMode     !== 'TOUS') etroit.push(_cmdMode);
@@ -14149,13 +14168,49 @@ function _sviGroupes(rows, codes){
 // Périmètre commun au sélecteur ET à la liste : onglet + commercial + recherche.
 // Les deux doivent compter la même chose, sinon une carte annonce 32 commandes et
 // la liste en montre 12 sans que rien n'explique l'écart.
+//
+// UNE RECHERCHE SORT DE L'ONGLET, comme dans les Commandes. La page ouvre sur
+// « En production » (_sviFilter = 'encours') et la recherche s'appliquait DANS
+// l'onglet : chercher un dossier déjà terminé n'y ramenait rien, et l'écran ne
+// disait pas pourquoi. Chercher est un acte de consultation, pas de parcours.
+// Le filtre commercial, lui, reste appliqué : on l'a choisi à la main.
+// _sviHint écrit au-dessus de la liste ce qui a vraiment été balayé.
 function _sviScope(){
-  const q = (_sviSearch||'').trim().toLowerCase();
-  let rows = _sviRows().filter(r => _sviMatchTab(r, _sviFilter));
+  const cherche = !!_rechNorm(_sviSearch);
+  let rows = _sviRows();
+  if (!cherche)       rows = rows.filter(r => _sviMatchTab(r, _sviFilter));
   if (_sviCommercial) rows = rows.filter(r => _sameOp(r.commercial, _sviCommercial));
-  if (q) rows = rows.filter(r => (r.numero+' '+r.client+' '+r.produit+' '+r.commercial
-    + (r.urgent ? ' urgent ' + (r.urgentNote||'') : '')).toLowerCase().includes(q));
-  return rows;
+  return _sviChercher(rows, _sviSearch);
+}
+
+// Où chercher dans une ligne de suivi, avec la recherche partagée des Commandes
+// (mots dans n'importe quel ordre, accents ignorés, une lettre d'écart tolérée
+// en repli). Avant, c'était une sous-chaîne contiguë sur ces mêmes champs.
+// « urgent » reste dans la botte de foin : le taper doit ramener les dossiers
+// marqués urgents, comme avant.
+function _sviFoin(r){
+  return r._foin || (r._foin = _rechNorm(r.numero + ' ' + r.client + ' ' + r.produit
+    + ' ' + r.commercial + (r.urgent ? ' urgent ' + (r.urgentNote || '') : '')));
+}
+function _sviMots(r){
+  return r._mots || (r._mots = _sviFoin(r).split(' ').filter(Boolean));
+}
+function _sviChercher(rows, requete){
+  return _rechercheMots(rows, requete, _sviFoin, _sviMots);
+}
+
+// CE QUE LA RECHERCHE A BALAYÉ, écrit au-dessus de la liste. Sans cette ligne,
+// le compteur de l'onglet « En production » semblerait contredire la liste. Et
+// la vue posée sur une phase ou une étape peut encore cacher des dossiers
+// trouvés : les compter ici évite de conclure à une absence.
+function _sviHint(trouvees, rows){
+  if (!_rechNorm(_sviSearch)) return '';
+  const n = trouvees.length;
+  const bouts = [ n + ' trouvée' + (n > 1 ? 's' : '') + ' sur tous les onglets' ];
+  if (_sviCommercial) bouts.push('limité à ' + _sviEsc(_sviCommercial));
+  const ailleurs = n - rows.length;
+  if (ailleurs > 0) bouts.push(ailleurs + ' hors de cette vue — revenez au choix des phases pour les voir');
+  return '<div class="svi-hint">' + bouts.join(' · ') + '</div>';
 }
 
 function _sviRenderBody(){
@@ -14166,9 +14221,11 @@ function _sviRenderBody(){
   const host = document.getElementById('suiviBody'); if (!host) return;
   const q = (_sviSearch||'').trim().toLowerCase();
   const ph = _sviPhase ? SVI_PHASES.find(p => p.key === _sviPhase) : null;
-  let rows = _sviScope();
+  const trouvees = _sviScope();
+  let rows = trouvees;
   if (_sviEtape)   rows = rows.filter(r => r.cur === _sviEtape);
   else if (ph)     rows = rows.filter(r => r.cur && ph.codes.includes(r.cur));
+  const hint = _sviHint(trouvees, rows);
 
   // Les étapes vides d'une phase sont montrées : elles disent « personne n'attend ici »,
   // ce qui est une information quand on regarde un poste de travail. Dès qu'une recherche
@@ -14180,7 +14237,7 @@ function _sviRenderBody(){
   if (!rows.length && !(montrerVides && codes)){
     // Sur l'onglet « En retard », une liste vide est une BONNE nouvelle : le message
     // générique « aucune commande à afficher » ferait croire à un filtre mal réglé.
-    host.innerHTML = (_sviFilter === 'late' && !_sviEtape && !_sviPhase && !_sviCommercial && !q)
+    host.innerHTML = hint + (_sviFilter === 'late' && !_sviEtape && !_sviPhase && !_sviCommercial && !q)
       ? '<div class="svi-empty">✓ Aucune commande en retard.<br>'
         + '<small>Toutes les étapes en cours tiennent leur rythme cible, et aucune échéance de livraison n\'est dépassée.</small></div>'
       : '<div class="svi-empty">Aucune commande à afficher.<br>'
@@ -14189,7 +14246,7 @@ function _sviRenderBody(){
   }
 
   const groupes = _sviGroupes(rows, codes).filter(g => g.rows.length || montrerVides);
-  host.innerHTML = groupes.map(g => {
+  host.innerHTML = hint + groupes.map(g => {
     const n = g.rows.length;
     const nUrg = g.rows.filter(r => r.urgent).length;
     const ferme = n ? _sviGrpFermes.has(g.code) : true;
@@ -14367,6 +14424,7 @@ function _sviInjectStyle(){
   .svi-sel,.svi-search{font:inherit;font-size:13.5px;padding:8px 12px;border:1px solid var(--color-border,#e5e3df);border-radius:9px;background:var(--color-surface,#fff);color:var(--color-text,#1c1917)}
   .svi-search{flex:1;min-width:180px}
   .svi-empty{text-align:center;color:var(--color-text-muted,#78716c);padding:40px 20px;font-size:14px}
+  .svi-hint{margin:0 0 10px;padding:8px 12px;border-left:2px solid #e8834a;background:#fdf0e8;border-radius:9px;font-size:12.5px;color:var(--color-text-secondary,#78716c)}
 
   /* ── Sélecteur de phases ── */
   .svi-ph-title{font-size:19px;font-weight:800;color:var(--color-text,#1c1917)}
