@@ -211,6 +211,146 @@ message. Utiliser un id bidon pour ne rien écrire. Voir `POS_AUTO_instructions_
 - Fix collision dossierId multi-navigateurs
 - Tâches libres visibles dans operateur.html
 
+### Impression du calendrier par phase (2026-12-16, EN LIGNE)
+
+Les trois grilles de la page Calendrier s'impriment désormais séparément, sur le même
+modèle que la PAO qui était seule à le savoir faire : bouton **Imprimer** dans l'entête
+de *Production planifiée* et de *Livraison / retrait client* → `printCalendrierGrille(kind)`.
+Chaque feuille = la grille du mois affiché PUIS la liste des commandes sans date, avec une
+dernière colonne vide à remplir à la main (comme « PAO en cours sans date de BAT »).
+Le tableau mensuel est sorti de `printCalendrier` (`_calGridPrintTable`) : la feuille d'une
+grille seule et celle du mois entier posent les mêmes cases.
+
+⚠️ **Côté production, les réservations sont hors périmètre de la liste « sans date »** :
+`_collectDeliveries` leur laisse `dateProd` TOUJOURS vide (le modèle ne leur donne pas de
+date de production), elles rempliraient la feuille sans rien à y dater. Elles figurent bien
+dans la liste client sans date. Une commande déjà livrée / retirée est exclue des deux.
+
+**FRONT UNIQUEMENT — ni `clasp push` ni `clasp deploy`** : Code.gs n'est pas touché et le
+déploiement en service répondait déjà `SERVER_VERSION 10` au ping. Publié par `git push`
+sur `main` → GitHub Pages. Commits `3405152` (la fonctionnalité) et `a2bc2d5` (les
+marqueurs). APP_VERSION **264 · 2026-12-16**, CACHE_NAME **v265**,
+`?v=20261216-impression-calendrier`.
+
+### Suivi BAT en feuille + arborescence Drive par client (2026-12-15, EN SERVICE)
+
+**Ce qui existait déjà** : les BAT sont écrits dans la feuille `BATs` du classeur POS
+depuis le début (22 colonnes, upsert par ID, action `addBat`) — 807 lignes / 362
+dossiers au 2026-12-15. Ce n'était pas une table lisible : ni client, ni phase, dates
+ISO, colonne `Files` en JSON. Les fichiers partaient TOUS à plat dans `POS_PiecesJointes`.
+
+**Ajouté** (Code.gs, `SERVER_VERSION` 3) :
+- Action **`setupSuiviBat`** → pose deux onglets de FORMULES dans le classeur POS :
+  `SUIVI BAT` (une ligne par round, 20 colonnes) et `SUIVI BAT - DOSSIERS`
+  (une ligne par dossier = état courant, trié par attente décroissante, + compteurs
+  « à qui la balle »). **Aucun déclencheur, aucune recopie serveur** : les formules
+  lisent `BATs` et `Dossiers`, donc la vue suit le POS à la seconde et survit à tout.
+  Relancer l'action est sans danger (elle réécrit les formules).
+- Arborescence **`POS_Clients/<CLIENT>/<N° commande>/{1-Simulations, 2-BAT, 3-Retours,
+  4-Fichiers finaux}`**, créée à la volée. Clé = **DossierId, jamais le numéro** : un
+  même dossier porte parfois deux numéros selon le poste qui a écrit la ligne BAT
+  (`D_CMD_Cmsymi50e768l` = « CMD-470 » ET « CMD-260818-151243 »). Client et numéro
+  sont relus dans la feuille `Dossiers`, qui fait foi. Mémorisée dans une feuille
+  **`DossiersDrive`** (cache : après la 1ʳᵉ fois, aucun appel Drive).
+- `handleUploadFile` accepte `dossierId` + `kind` et range le fichier dans la bonne
+  branche ; **tout échec se rabat sur `POS_PiecesJointes`** plutôt que de perdre le
+  fichier. Les autres appelants d'`uploadFile` (photos de commande, achats…) sont
+  inchangés, faute de `kind`.
+- Action **`rangerFichiersBat`** : DÉPLACE les fichiers déjà sur Drive dans la bonne
+  branche. Déplacer et non copier = l'ID du fichier ne change pas, donc tous les liens
+  déjà écrits dans `BATs` restent valides. Mode PLAN par défaut, chunkée (curseur en
+  ScriptProperties, `limite` ~120 fichiers), idempotente.
+- Front : bouton « Dossier Drive ↗ » dans la section Épreuves (`batOpenDriveFolder`,
+  ouvre l'onglet AVANT l'appel sinon le pop-up est bloqué). APP_VERSION 263,
+  CACHE_NAME v264, `?v=20261215-suivi-bat-drive`.
+
+⚠️ **Défaut de données trouvé au passage** : la feuille `BATs` porte au moins une
+ligne EN DOUBLE pour un même ID (`BATmx2vsm53d7fa`, dossier `D_CMD_Cmwyon5p51s6j`).
+`handleAddBat` s'arrêtait au PREMIER ID trouvé : la seconde ligne restait figée sur
+« à envoyer » alors que le BAT était validé le 2026-12-10, et `getBats` renvoyait donc
+deux objets contradictoires pour le même round. Corrigé des deux côtés — `handleAddBat`
+réécrit TOUTES les lignes de l'ID (rien n'est supprimé, elles convergent) et prend pour
+référence la plus avancée (`BAT_STATUS_RANK_`) ; la colonne « Dernier round ? » départage
+createdAt → version → decidedAt. **Chercher d'autres doublons avant de se fier à un
+compte de BAT.**
+
+⚠️ **`">"&""` ne compte RIEN dans un COUNTIFS Sheets** : le fantôme passait le test de
+départage tant que la comparaison se faisait sur une cellule vide. Tester `=""` à part
+(`COUNTIFS(...,"<>")`).
+
+**Les deux vues sont CLASSÉES PAR MOIS** (demandé le 2026-12-15) : colonne « Mois » en
+tête, lignes triées du plus récent au plus ancien. Trois contraintes apprises en le
+faisant :
+- On ne peut pas trier des colonnes indépendantes : la feuille 1 est désormais **UNE
+  seule formule**, `SORT(FILTER(HSTACK(...21 expressions...)))`. `HSTACK`, jamais `{a,b}`.
+- **La clé de tri est la chaîne ISO BRUTE de `BATs!L`**, pas la date convertie :
+  « 2026-12-15T… » se trie alphabétiquement dans l'ordre chronologique, et une chaîne
+  vide finit en QUEUE. Sur la date convertie, toute ligne à l'horodatage illisible
+  serait remontée en tête (en ordre décroissant le texte passe avant les nombres).
+- **Le nom du mois vient d'un `CHOOSE(MONTH;…)`, jamais de `TEXT(d;"mmmm aaaa")`** :
+  les codes de format de TEXT sont traduits selon la langue du classeur.
+La feuille 2 ne trie plus : `FILTER` conserve l'ordre de sa source. Elle a donc perdu
+le tri par urgence (Gino l'a accepté explicitement après avertissement).
+Colonnes décalées de 1 : « Dernier round ? » est en **T**, « Qui a la balle » en **G**
+sur la feuille 2, compteurs en **P/Q**.
+
+**Fichier partagé séparé** : `SUIVI BAT — FOREVER MG`
+(`18b7Hc8wRZxcJ-MlSt0WL7jt1jr4ULPmQ5mirEJJ_JT0`, propriétaire commercial4evermg),
+deux onglets alimenés par IMPORTRANGE du classeur POS (`A1:N450` et `A1:U1100`).
+Créé parce que **masquer ou protéger un onglet ne protège RIEN** : masquer se défait
+en deux clics, protéger n'empêche que l'édition. La seule frontière est un autre
+fichier — le classeur POS contient Ventes, Encaissements, Utilisateurs, JournalAcces.
+→ **IMPORTRANGE exige une autorisation donnée depuis un NAVIGATEUR SUR ORDINATEUR**
+(message exact : « Please use a desktop web browser to connect this sheet »). Aucune
+API ne peut la donner. **UN seul clic suffit pour tout le fichier** : l'accord se noue
+entre deux classeurs, pas par onglet ni par formule.
+→ IMPORTRANGE **conserve les liens** des cellules HYPERLINK (vérifié cellule par
+cellule : le champ `hyperlink` est bien transmis). J'avais annoncé le contraire à tort.
+
+⚠️ **Les dossiers Drive de l'arborescence ne sont PAS partagés** : `setSharing` n'est
+appliqué qu'à `POS_PiecesJointes` et aux FICHIERS, pas aux dossiers créés par
+`_dossierDriveFolders_`. Les droits Drive étant **hérités**, il suffit de partager la
+racine `POS_Clients` UNE fois : tout en découle, y compris les dossiers futurs.
+
+⚠️ **Course à la création d'arborescence**, constatée en production le 2026-12-15 :
+deux `handleAddBat` simultanés pour un même dossier ont créé chacun leur jeu de quatre
+sous-dossiers (Marie Annick / CMD-261214-104400, deux lignes à 12:58:33). Corrigé par
+un verrou **pris séparément**, autour de la seule création, avec **relecture après
+l'attente** — sans cette relecture le verrou ne sert à rien. Son échec reste doux :
+`handleAddBat` relâche son propre verrou AVANT d'appeler la création, et un verrou
+occupé renvoie un échec que les trois appelants savent absorber.
+
+⚠️ **Une action Apps Script qui travaille en masse a besoin d'un budget de TEMPS,
+pas d'une limite en nombre d'éléments.** `rangerFichiersBat` avait une limite de 120
+fichiers : la passe a été tuée à 5 min 40 par le plafond de 6 minutes, parce que le
+coût réel n'était pas le fichier mais la création d'une arborescence (~10 s : dossier
+client + dossier commande + 4 sous-dossiers). Conséquences d'une passe tuée :
+le curseur de reprise n'est PAS enregistré (il l'est en fin de fonction) et le POST
+ne rend **aucune redirection** — le client n'a rien à lire et croit à un échec réseau,
+alors que le serveur a bien travaillé.
+→ Budget de 4 min 30 (`Date.now() - t0 > 270000`), arrêt net, curseur enregistré,
+réponse lisible. Le compte rendu renvoie `secondes` et `arretePourTemps`.
+→ **Vérifier par le JOURNAL, pas par la réponse HTTP** : `JournalAcces` a montré
+l'heure de chaque `BAT_DRIVE_ARBO` et l'absence de l'entrée finale, ce qui a daté
+la coupure à la seconde.
+
+⚠️ **FAUX : « GAS `setFormula` écrit toujours en en-US »** — c'est ce que j'ai cru le
+2026-12-15, et la pose des feuilles est sortie **entièrement en `#ERROR!`** sur le
+classeur POS. `setFormula` enregistre la chaîne TELLE QUELLE ; c'est le **classeur**
+qui la relit selon SA langue. Le classeur POS est en **`fr_FR`** : une formule écrite
+avec des virgules y échoue sur toutes les cellules, même
+`=ARRAYFORMULA(IF(BATs!A2:A="","",BATs!D2:D))`.
+→ `handleSetupSuiviBat` **sonde** le classeur (`=SUM(1,2)` en Z1 : 3 = virgules,
+1,2 = point-virgules) et convertit via `_fSepApply_`, qui ne touche pas aux virgules
+situées dans une chaîne. Le séparateur retenu part dans le journal (`SUIVI_BAT_SETUP`)
+et dans la réponse de l'action.
+→ **Ne JAMAIS écrire de littéral de tableau `{a,b}` dans une formule posée par GAS** :
+son séparateur de colonnes vaut `,` en en-US mais `\` en fr_FR, et `;` y désigne les
+LIGNES — la conversion le casserait sans bruit. Utiliser une plage contiguë
+(`VLOOKUP(clé, Dossiers!A:C, 3, FALSE)` au lieu de `{A:A,C:C}`) ou `CHOOSECOLS`.
+→ **Un classeur de test doit avoir la MÊME langue que la production** (fr_FR). Le
+passer en en_US « pour imiter GAS » rend le test inutile sur ce point précis.
+
 ### Droits : le backend ne garde RIEN (vérifié le 2026-10-19)
 `handleSetEtapeManuelle`, `handleAttribuerTache`, `handlePointerAction` n'ont AUCUN
 contrôle de rôle dans Code.gs. Les restrictions sont purement front : `_peutPiloterEtapes()`
@@ -281,8 +421,11 @@ Deux cibles séparées — ne pas les confondre :
   réécrit `appsscript.json` à sa façon et remet `timeZone` à Africa/Nairobi.
   Vérifier le distant avec un `clasp pull` dans un dossier temporaire, puis `-f`.
   Apps Script ne sert PAS le HTML : le front tape l'URL `/exec` (`APPS_SCRIPT_URL` dans app.js).
-  ⚠️ **clasp n'est PAS connecté** (remis en état le 2026-11-26, sur demande de Gino,
-  après le déploiement v237) : pas de `~/.clasprc.json`.
+  ✅ **clasp est de nouveau connecté** (constaté le 2026-12-16) : `~/.clasprc.json`
+  EST présent, clasp 2.5.0 installé. La note précédente (« pas de `.clasprc.json` »,
+  état laissé le 2026-11-26 après le déploiement v237) n'est donc plus vraie : Gino a
+  réouvert une session depuis. Le cran de sûreté tombe avec elle — un `clasp push`
+  partirait sans rien demander, donc **demander l'accord de Gino avant de pousser**.
   **Toujours commencer par `clasp login --status`** : si un déploiement précédent a laissé
   une session ouverte, `clasp push` part sans rien activer — c'est arrivé le 2026-11-26.
   **DEUX sauvegardes** existent désormais, toutes deux avec `refresh_token` :

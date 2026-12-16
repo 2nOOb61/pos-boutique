@@ -78,6 +78,49 @@ avant de publier une correction, et avant toute écriture dans le classeur.
 - **Garde-fou sur l'entrée vide** : un index vide ne prouve rien (la feuille au
   format ancien en renvoie un) — s'abstenir plutôt que d'agir sur toute la base.
 
+## TESTER DES FORMULES SHEETS (ajouté le 2026-12-15)
+
+- **Le connecteur Sheets ne peut pas écrire dans le classeur POS, mais il peut créer
+  un classeur jetable** (connecteur Drive, `create_file` en
+  `application/vnd.google-apps.spreadsheet`) et y écrire. C'est là qu'on teste.
+- **Tester sur le VOLUME RÉEL sans rien copier à la main** :
+  `copy_sheet_to_another_spreadsheet` recopie les feuilles `BATs` et `Dossiers` du POS
+  dans le classeur de test (lecture seule côté POS, zéro coût de contexte). Les 10
+  lignes inventées validaient les formules ; les 807 vraies lignes ont révélé le
+  doublon de ligne et un départage manquant. **Les deux passes sont nécessaires** :
+  les petites données testent les cas (chaque statut, l'orphelin), le volume réel
+  teste la réalité.
+- **Vérifier que la formule testée est MOT POUR MOT celle que le code produit** :
+  extraire le bloc de formules de Code.gs, l'exécuter en Node, comparer les chaînes.
+  Sinon on valide une variante retapée.
+- **Un écart de 1 est un défaut, pas un arrondi.** « 363 derniers rounds pour 362
+  dossiers » a mené à une ligne fantôme en production qui annonçait « à envoyer »
+  pour un BAT validé depuis 5 jours. Poursuivre jusqu'à ce que les comptes tombent
+  juste et que la somme des compteurs vaille le total.
+- **Lire la valeur d'une cellule ne prouve pas que son LIEN est vivant.** Après avoir
+  classé les vues par mois, j'ai lu « Ouvrir » dans les colonnes de liens et conclu que
+  tout allait bien. Gino a vu que plus rien ne s'ouvrait : `HSTACK` ne garde que le
+  texte affiché et jette le lien. Pour une cellule censée être cliquable, c'est le
+  champ `hyperlink` qu'il faut relire (`get_spreadsheet` + `includeGridData`), jamais
+  `formattedValue`.
+- **Isoler le coupable par la mesure plutôt que par le raisonnement.** Trois formules
+  jumelles dans trois cellules voisines ont tranché en un appel :
+  `ARRAYFORMULA(HYPERLINK)` garde le lien, `SORT(ARRAYFORMULA(HYPERLINK))` le garde,
+  `HSTACK(ARRAYFORMULA(HYPERLINK))` le perd. Sans ça j'aurais soupçonné le tri — et
+  renoncé au classement par mois pour rien.
+- **Un test ne vaut que si son ENVIRONNEMENT est celui de la production.** J'ai réglé
+  le classeur de test en `en_US` pour « imiter GAS », validé 20 formules sur les 807
+  vraies lignes, et la pose en production est sortie à 100 % en `#ERROR!` : le vrai
+  classeur est en `fr_FR` et refuse la virgule comme séparateur d'arguments. Le volume
+  réel ne suffit pas, il faut la même langue, la même locale, le même format.
+- **Quand une hypothèse technique sert de fondation, la vérifier, pas la citer.**
+  « GAS écrit toujours en en-US » venait de la documentation, paraissait solide, et
+  était fausse en pratique. Une sonde à l'exécution (`=SUM(1,2)` : 3 ou 1,2 ?) coûte
+  deux appels et ne se trompe jamais, dans aucune langue.
+- **Les cellules de dessous bloquent l'expansion** : une formule de test laissée en
+  A20 fait répondre `#REF!` à un tableau qui déborde sur 362 lignes. Nettoyer la
+  zone avant de conclure que la formule est fausse.
+
 ## VÉRIFICATION D'UN DÉPLOIEMENT
 
 - **Un marqueur que l'ANCIENNE version ne peut pas produire**, jamais la simple
@@ -87,6 +130,19 @@ avant de publier une correction, et avant toute écriture dans le classeur.
 - **Vérifier le comportement, pas le numéro** côté client aussi : chercher dans
   `app.js` publié la présence de la fonction ajoutée.
 - Compter 1 à 2 min pour GAS, ~60 s pour GitHub Pages.
+- **D'abord QUELLE cible, ensuite comment.** « Déploie avec clasp » ne veut pas dire que
+  clasp est le chemin : un changement qui ne touche que `app.js` / `index.html` /
+  `style.css` / `sw.js` / `operateur.html` part par `git push` sur GitHub Pages, et un
+  `clasp push` n'aurait rien publié (`.claspignore` exclut ces fichiers). Le dire avant
+  de lancer quoi que ce soit, et vérifier : `git log -- Code.gs` + le `ping` comparé au
+  `SERVER_VERSION` local — égaux = rien à déployer côté GAS.
+- **Un changement front n'est en ligne qu'avec SES TROIS marqueurs** : `APP_VERSION`
+  (app.js), `CACHE_NAME` (sw.js) et `app.js?v=` (index.html). Sans eux, GitHub Pages sert
+  bien le nouveau fichier mais le service worker continue de donner l'ancien aux postes.
+- **Le `ping` se demande à PLAT** : `?action=ping` renvoie `{"ok":true,"version":"10 · …"}`,
+  tandis que `payload={"action":"ping"}` répond « Action payload inconnue » — c'est une
+  LECTURE, et seules les écritures passent par `payload`. Un smoke test mal formé fait
+  croire à un déploiement raté (l'inverse du piège déjà noté pour les écritures).
 
 ## COMMUNICATION
 
