@@ -19,7 +19,7 @@ const SHEET_ID = '1Lsf_OhhuKYlSE3S_OpJwzUEy78LBdFDj_1dmYuT70eo'; // ← votre ID
 //
 // La partie après le point médian décrit le dernier changement : elle sert à
 // l'humain qui lit la réponse, le numéro seul sert à la comparaison.
-const SERVER_VERSION = '10 · 2026-12-15 · liens Drive hors du bloc trié : HSTACK les effaçait';
+const SERVER_VERSION = '11 · 2026-12-16 · colonne Rang_Prod : ordre de passage dans la journée de production';
 
 // Feuilles existantes POS
 const SHEET_PRODUCTS     = 'Produits';
@@ -3039,7 +3039,7 @@ function handleGetCommandes(data) {
   // (une page = une tranche de la feuille) ; un id en doublon posé bien plus loin
   // ferait sinon relire tout l'intervalle, donc on lit par segments dès que le trou
   // dépasse 25 lignes — un getValues de plus coûte moins que 1000 cellules inutiles.
-  const nCols = Math.min(lastCol, 30);   // col 30 = PersoItems, la dernière lue ici
+  const nCols = Math.min(lastCol, 35);   // col 35 = Rang_Prod, la dernière lue ici
   const besoin = [];
   pageIds.forEach(id => rowsById[id].forEach(rw => besoin.push(rw)));
   besoin.sort((a, b) => a - b);
@@ -3087,6 +3087,7 @@ function _commandeFromRows_(id, rws, seq) {
     poles: _parsePoles_(r[26]),            // col 27 = Poles (JSON array de clés)
     finaliseParUser:  String(r[27]||''),   // col 28 = qui a finalisé (username)
     finaliseParLabel: String(r[28]||''),   // col 29 = qui a finalisé (libellé)
+    rangProd: Number(r[34]) || 0,          // col 35 = rang dans la journée de production
     photos: [],
     seq: seq,
     // Empreinte de la ou des lignes de cette commande — MÊME calcul que
@@ -3162,7 +3163,7 @@ function handleGetCommandesIndex(data) {
   if (String(sh.getRange(1, 3).getValue() || '').toLowerCase() === 'fournisseur') {
     return { ok:true, index:[], total:0 };
   }
-  const nCols = Math.min(lastCol, 30);   // col 30 = PersoItems, la dernière lue
+  const nCols = Math.min(lastCol, 35);   // col 35 = Rang_Prod, la dernière lue
   const rows = sh.getRange(2, 1, lastRow - 1, nCols).getValues();
   const pos = {}, out = [];
   for (let i = 0; i < rows.length; i++) {
@@ -3479,7 +3480,7 @@ function _addCommande_(data) {
   const _need = 30 - sh.getMaxColumns();
   if (_need > 0) sh.insertColumnsAfter(sh.getMaxColumns(), _need);
   // col 31 = UID du geste, col 32..34 = traçabilité de la clôture (cf. E)
-  _ensureTailCols_(sh, 31, ['UID','Cloture_Motif','Cloture_Reste','Cloture_Par']);
+  _ensureTailCols_(sh, 31, ['UID','Cloture_Motif','Cloture_Reste','Cloture_Par','Rang_Prod']);
 
   // Unicité : l'ID de commande est déjà unique par construction (CMD + horodatage)
   // — s'il existe, c'est le MÊME geste rejoué, pas une nouvelle commande.
@@ -3620,7 +3621,7 @@ function _updateCommande_(data) {
   if (!sh) return { ok:false, error:'Feuille Commandes introuvable' };
   const errMontant = _validerMontantsPositifs_(data || {});
   if (errMontant) return { ok:false, error: errMontant };
-  _ensureTailCols_(sh, 31, ['UID','Cloture_Motif','Cloture_Reste','Cloture_Par']);
+  _ensureTailCols_(sh, 31, ['UID','Cloture_Motif','Cloture_Reste','Cloture_Par','Rang_Prod']);
   // LECTURE BORNÉE À LA COLONNE DES ID. Cette lecture ne servait qu'à UNE chose :
   // trouver la ligne qui porte `data.id`. Tout le reste de la mise à jour écrit par
   // `sh.getRange(ligne, …)` et ne relit jamais la table chargée. La feuille
@@ -3659,6 +3660,11 @@ function _updateCommande_(data) {
     if (data.deliveryMode !== undefined)     sh.getRange(ligne, 7).setValue(data.deliveryMode);     // col G = Mode_Livraison
     if (data.dateLivraison !== undefined)     sh.getRange(ligne, 10).setValue(data.dateLivraison);     // col J = Date_Livraison (client)
     if (data.dateLivraisonProd !== undefined) sh.getRange(ligne, 23).setValue(data.dateLivraisonProd); // col W = Date_Livraison_Prod
+    // col AI = Rang_Prod : rang de passage dans la journée de production. Écrit par
+    // « Travaux du jour ». Un rang sans date n'a pas de sens, mais on ne l'efface
+    // pas d'office : retirer une commande du jour puis la replacer doit lui rendre
+    // sa place, pas la renvoyer en fin de file.
+    if (data.rangProd !== undefined) sh.getRange(ligne, 35).setValue(Number(data.rangProd) || 0);
     if (data.dateBAT !== undefined)           sh.getRange(ligne, 24).setValue(data.dateBAT);           // col X = Date_BAT
     if (data.fraisLivraison !== undefined)   sh.getRange(ligne, 9).setValue(Number(data.fraisLivraison)||0);  // col I = Frais_Livraison
     if (data.subtotal !== undefined)         sh.getRange(ligne, 11).setValue(Number(data.subtotal)||0);       // col K = Sous_Total

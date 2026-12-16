@@ -705,6 +705,15 @@ const ROLE_LABELS = {
 };
 const ALLOWED_ROLES = ['chef_atelier','operateur_prod','machiniste','pao','finition','livreur','admin','gestionnaire'];
 
+// ── CLOISONNEMENT DES DÉLAIS ────────────────────────────────────────
+// Doublon VOLONTAIRE de _ATELIER_ROLES / _voitDelais (app.js) : ce fichier est
+// autonome, il ne charge pas app.js. Les deux listes doivent rester identiques.
+// Un opérateur ne lit pas l'horizon d'une commande — ni la date de production,
+// ni la date promise au client : son repère est l'échéance de SA tâche, posée
+// par le responsable dans « Travaux du jour ».
+const _ATELIER_ROLES = ['pao', 'finition', 'operateur_prod', 'machiniste'];
+function _voitDelais(){ return !!currentUser && !_ATELIER_ROLES.includes(currentUser.role); }
+
 // Pipeline de production — le circuit des travaux.
 // ⚠️ Les `code` et l'ORDRE doivent rester IDENTIQUES à ETAPES_CONFIG (app.js) et
 // ETAPES_PROD (Code.gs) : le serveur fait avancer le statut du dossier vers
@@ -1640,7 +1649,7 @@ function _circCard(row) {
   const bits = [];
   if (d.produit)       bits.push(_esc(d.produit));
   if (d.quantite)      bits.push(_esc(d.quantite) + ' u');
-  if (d.dateLivraison) bits.push('livraison ' + _circDateFr(d.dateLivraison));
+  if (d.dateLivraison && _voitDelais()) bits.push('livraison ' + _circDateFr(d.dateLivraison));
   const urgent = _circUrgent(d);
   if (d.priorite && d.priorite !== 'Normale' && !urgent) bits.push(_esc(d.priorite));
   if (urgent && _circUrgentNote(d)) bits.push(_esc(_circUrgentNote(d)));

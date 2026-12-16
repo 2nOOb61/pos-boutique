@@ -26,7 +26,7 @@
 <!-- QR/Barcode Scanner library -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="./style.css?v=20261204-catalogue-actualisation">
+<link rel="stylesheet" href="./style.css?v=20261216-travaux-du-jour">
 
 <style>
 /* ══ FOREVER MG — Modules Attribution & Production ══ */
@@ -1468,6 +1468,10 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
         <!-- ===== PRODUCTION ===== -->
         <div class="sidebar-group" data-group="production">
           <button type="button" class="sidebar-group-title" onclick="toggleSidebarGroup(this)" aria-expanded="true"><span>Production</span><svg class="sidebar-group-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
+          <button class="nav-btn sidebar-btn" data-roles="admin,chef_atelier,commerciale" onclick="showPage('travaux-jour',this)" aria-label="Travaux du jour">
+            <span class="sidebar-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><polyline points="9 16 11 18 15 14"/></svg></span>
+            <span class="sidebar-label">Travaux du jour <span id="navTjBadge" style="display:none;background:#e8834a;color:#fff;border-radius:20px;padding:1px 7px;font-size:11px;font-weight:700;margin-left:2px" aria-live="polite">0</span></span>
+          </button>
           <button class="nav-btn sidebar-btn" data-roles="admin,chef_atelier,operateur_prod,machiniste,pao,finition,livreur,gestionnaire" onclick="showPage('attribution',this)" aria-label="Attribution">
             <span class="sidebar-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg></span>
             <span class="sidebar-label">Attribution</span>
@@ -1496,7 +1500,7 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
             <span class="sidebar-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span>
             <span class="sidebar-label">Finitions</span>
           </button>
-          <button class="nav-btn sidebar-btn" data-roles="admin,commerciale,chef_atelier,gestionnaire,pao" onclick="showPage('calendrier',this)" aria-label="Calendrier">
+          <button class="nav-btn sidebar-btn" data-roles="admin,commerciale,chef_atelier,gestionnaire" onclick="showPage('calendrier',this)" aria-label="Calendrier">
             <span class="sidebar-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="8" y1="14" x2="8" y2="14"/><line x1="12" y1="14" x2="12" y2="14"/><line x1="16" y1="14" x2="16" y2="14"/><line x1="8" y1="18" x2="8" y2="18"/><line x1="12" y1="18" x2="12" y2="18"/></svg></span>
             <span class="sidebar-label">Calendrier</span>
           </button>
@@ -2654,7 +2658,7 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
           Imprimer
         </button>
-        <button class="btn-secondary-action" onclick="openPlanningProdModal()" title="Imprimer le planning de production : étape en cours et responsable par commande">
+        <button class="btn-secondary-action delais-only" onclick="openPlanningProdModal()" title="Imprimer le planning de production : étape en cours et responsable par commande">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="8" y1="14" x2="16" y2="14"/><line x1="8" y1="18" x2="13" y2="18"/></svg>
           Planning
         </button>
@@ -2897,6 +2901,23 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
     <div id="finitionsContent"></div>
   </div>
 
+  <!-- ═══ TRAVAUX DU JOUR ═══════════════════════════════════════════
+       Les délais de production sont masqués à l'atelier : c'est ICI que le
+       responsable et les commerciaux étalent le mois en journées de travail.
+       Gauche = ce qui n'a pas encore de jour. Droite = la journée choisie,
+       dans l'ordre de passage. Tout le contenu est rendu par renderTravauxJour().
+  -->
+  <div class="page" id="page-travaux-jour" data-roles="admin,chef_atelier,commerciale">
+    <div class="page-topbar">
+      <div>
+        <h1 class="page-title">Travaux du jour</h1>
+        <p class="page-subtitle">R&eacute;partissez les commandes jour par jour et fixez l'ordre de passage de l'atelier</p>
+      </div>
+      <div id="tjTopActions"></div>
+    </div>
+    <div id="tjContainer"></div>
+  </div>
+
   <div class="page" id="page-tableau" data-roles="admin,chef_atelier,operateur_prod,machiniste,pao,finition,livreur,gestionnaire,commerciale">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:16px">
       <div>
@@ -2912,7 +2933,7 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
     <div id="kanbanContent"></div>
   </div>
 
-  <div class="page" id="page-calendrier" data-roles="admin,commerciale,chef_atelier,gestionnaire,pao">
+  <div class="page" id="page-calendrier" data-roles="admin,commerciale,chef_atelier,gestionnaire">
     <div class="page-topbar">
       <div>
         <h1 class="page-title">Planification production &amp; livraisons</h1>
@@ -4391,7 +4412,7 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
 
 <div id="toast-container"></div>
 
-<script src="./app.js?v=20261216-impression-calendrier"></script>
+<script src="./app.js?v=20261216-travaux-du-jour"></script>
 
 <!-- Apps Script code: voir Code.gs -->
 

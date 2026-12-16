@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '264 · 2026-12-16';
+const APP_VERSION = '265 · 2026-12-16';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -312,6 +312,7 @@ const PAGE_LABELS = {
   stats:           'Statistiques',
   finances:        'Finances',
   'mon-dashboard': 'Mon tableau de bord',
+  'travaux-jour':  'Travaux du jour',
   attribution:     'Attribution / Dossiers',
   production:      'Production / Tâches',
   suivi:           'Suivi commande',
@@ -342,11 +343,19 @@ const PAGE_ACCESS = {
   config:         ['admin'],
   users:          ['admin'],
   journal:        ['admin'],
+  // Travaux du jour : l'écran où la date de production est posée. Le commercial
+  // y entre à part entière — c'est lui qui connaît l'urgence client — mais le
+  // responsable garde la main sur l'ordre de passage dans la journée.
+  'travaux-jour': ['admin','chef_atelier','commerciale'],
   attribution:    ['admin','chef_atelier','operateur_prod','machiniste','pao','finition','livreur','commerciale','gestionnaire'],
   blocages:       ['admin','chef_atelier','commerciale','gestionnaire'],
   production:     ['admin','chef_atelier','operateur_prod','machiniste','pao','finition','livreur','caissier','commerciale','utilisateur','gestionnaire','comptable'],
   machines:       ['admin','chef_atelier','operateur_prod','machiniste','pao','finition','gestionnaire','commerciale'],
-  calendrier:     ['admin','commerciale','chef_atelier','gestionnaire','pao'],
+  // Calendrier : deux grilles de dates (production + client). Les deux sont masquées
+  // à l'atelier (cf. _voitDelais) — la page serait vide pour la PAO, qui garde
+  // Suivi BAT, son vrai planning. On lui retire donc l'entrée plutôt que de lui
+  // ouvrir un écran sans contenu.
+  calendrier:     ['admin','commerciale','chef_atelier','gestionnaire'],
   'suivi-bat':    ['admin','commerciale','chef_atelier','pao','gestionnaire'],
   finitions:      ['admin','chef_atelier','finition','operateur_prod','machiniste','pao','gestionnaire','commerciale'],
   messagerie:     ['admin','chef_atelier','operateur_prod','machiniste','pao','finition','livreur','caissier','commerciale','utilisateur','gestionnaire','comptable'],
@@ -356,6 +365,41 @@ const PAGE_ACCESS = {
 };
 // Pages réservées au SUPER ADMIN uniquement (les autres admins ne les voient pas).
 const SUPERADMIN_ONLY_PAGES = ['users', 'journal'];
+
+// ════════════════════════════════════════════════════════════
+// CLOISONNEMENT DES DÉLAIS — L'ATELIER NE VOIT PAS L'HORIZON
+// ════════════════════════════════════════════════════════════
+// Règle posée par la direction : un opérateur qui lit « livraison le 14 janvier »
+// sur un travail de deux heures se donne un mois. Il ralentit, il permute ses
+// travaux, et le planning du responsable ne vaut plus rien. On lui retire donc
+// la mesure du temps restant, pas l'information de ce qu'il a à faire.
+//
+// Masquées aux rôles d'atelier : la DATE DE PRODUCTION (`dateLivraisonProd`) et
+// la DATE PROMISE AU CLIENT (`dateLivraison`) — les deux disent l'horizon.
+// Conservée : la DATE DE BAT (`dateBAT`), qui est un rendez-vous, pas un délai,
+// et sans laquelle la PAO ne peut pas s'organiser.
+//
+// Leur seul repère de temps devient l'ÉCHÉANCE DE LEUR TÂCHE, posée par le
+// responsable dans « Travaux du jour » : le jour où CETTE étape doit être finie.
+//
+// Ne concerne QUE l'affichage : les dates restent en base, continuent d'alimenter
+// les calculs du responsable, et repartent intactes vers le Sheet.
+const _ATELIER_ROLES = ['pao', 'finition', 'operateur_prod', 'machiniste'];
+
+// true = ce rôle a le droit de lire les dates d'horizon (production + client).
+// Un utilisateur non connecté est traité comme l'atelier : on ne montre pas de
+// délai à quelqu'un qu'on n'a pas encore identifié.
+function _voitDelais() {
+  return !!currentUser && !_ATELIER_ROLES.includes(currentUser.role);
+}
+
+// Enveloppe d'affichage : rend la date si le rôle y a droit, sinon la chaîne vide.
+// Utilisée partout où une date d'horizon part dans du HTML, pour que le masquage
+// tienne en un seul endroit plutôt qu'en trente conditions recopiées.
+function _delaiAffichable(ymd) {
+  return _voitDelais() ? (ymd || '') : '';
+}
+
 let editingUserId = null; // index dans localUsers
 
 let currentUser = null;
@@ -815,6 +859,8 @@ function showPage(id, btn, bnavBtn) {
   // articles et mode de retrait — sans elles la fiche sortirait vide.
   if (id==='production')   { _setupProdViewToggle(); loadTaches(); _autoRefreshProduction(); initModulesProduction();
     if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadReservationsFromScript()]).then(() => _ensureDossierLinks()).catch(()=>{}); }
+  if (id==='travaux-jour') { renderTravauxJour();
+    if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadDossiers()]).then(() => renderTravauxJour()).catch(()=>{}); }
   if (id==='machines')     { _enterMachinesPage(); }
   if (id==='calendrier')   { _ensureDossierLinks(); renderCalendrier(); if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadReservationsFromScript()]).then(() => { _ensureDossierLinks(); renderCalendrier(); }).catch(()=>{}); }
   if (id==='suivi-bat')    { renderSuiviBat(); if (APPS_SCRIPT_URL) Promise.all([loadBatsFromScript(), loadDossiers(), loadCommandesFromScript()]).then(() => renderSuiviBat()).catch(()=>{}); }
@@ -4724,6 +4770,19 @@ function _isSuperAdmin(user) {
 }
 function isSuperAdmin() { return _isSuperAdmin(currentUser); }
 
+// Afficher / masquer un élément de l'interface selon le rôle.
+// `display:none` posé en ligne NE SUFFIT PAS pour la sidebar : `.sidebar-btn`
+// porte `display:flex !important` (style.css), qui bat la règle en ligne sans
+// priorité. Résultat avant ce correctif : les entrées interdites à un rôle
+// restaient VISIBLES dans le menu — seul le clic était refusé par showPage.
+// On pose donc le masquage avec la même priorité ; l'affichage, lui, se contente
+// de retirer la règle pour laisser le CSS reprendre la main.
+function _setVisible(el, on) {
+  if (!el) return;
+  if (on) el.style.removeProperty('display');
+  else    el.style.setProperty('display', 'none', 'important');
+}
+
 function applyRolePermissions(role) {
   const ep = currentUser ? _effectivePages(currentUser) : null;
   // Système data-roles : affiche/masque selon le rôle (ou accès effectif pour les nav-btn)
@@ -4732,25 +4791,30 @@ function applyRolePermissions(role) {
     const onclick  = el.getAttribute('onclick') || '';
     const pageM    = onclick.match(/showPage\(['"]([^'"]+)['"]/);
     if (ep && pageM) {
-      el.style.display = ep.includes(pageM[1]) ? '' : 'none';
+      _setVisible(el, ep.includes(pageM[1]));
     } else {
-      el.style.display = allowed.includes(role) ? '' : 'none';
+      _setVisible(el, allowed.includes(role));
     }
   });
+  // `.delais-only` : les commandes d'écran qui ne produisent QUE des échéances
+  // (planning de production imprimé, échéanciers). Les masquer évite d'avoir à
+  // énumérer les rôles autorisés sur chaque bouton — la règle tient en un mot.
+  const _vd = _voitDelais();
+  document.querySelectorAll('.delais-only').forEach(el => _setVisible(el, _vd));
   const isAdmin = role === 'admin';
   document.querySelectorAll('.admin-only').forEach(el => {
-    if (!el.hasAttribute('data-roles')) el.style.display = isAdmin ? '' : 'none';
+    if (!el.hasAttribute('data-roles')) _setVisible(el, isAdmin);
   });
   const sheetsBtn = document.querySelector('[onclick="openScriptSettings()"]');
   if (sheetsBtn) sheetsBtn.style.display = isAdmin ? '' : 'none';
   // Zones des Réglages réservées au super admin (clés/technique, objectifs, rythme…)
   const su = isSuperAdmin();
-  document.querySelectorAll('.su-only').forEach(el => { el.style.display = su ? '' : 'none'; });
+  document.querySelectorAll('.su-only').forEach(el => _setVisible(el, su));
   // Masque les groupes/catégories de la sidebar dont aucun bouton n'est visible
   document.querySelectorAll('.sidebar-group').forEach(group => {
     const anyVisible = Array.from(group.querySelectorAll('.sidebar-btn'))
-      .some(b => b.style.display !== 'none');
-    group.style.display = anyVisible ? '' : 'none';
+      .some(b => b.style.getPropertyValue('display') !== 'none');
+    _setVisible(group, anyVisible);
   });
   restoreSidebarGroups();
 }
@@ -11080,6 +11144,11 @@ function _tacheRetardFlag(t) {
   if (!t || t.statut === 'TERMINE') return false;
   if (_tacheEchLate(t)) return true;
   if (_getTacheRetardInfo(t).isRetard) return true;
+  // Pour l'atelier, le retard du DOSSIER ne compte pas : sa date de production
+  // lui est masquée, et un « en retard » qu'il ne peut rattacher à rien de visible
+  // n'est pas une consigne, c'est un reproche sans adresse. Son retard à lui est
+  // celui de SA tâche — son jour, posé dans « Travaux du jour ».
+  if (!_voitDelais()) return false;
   if (t.dossierId && t.dossierId !== 'LIBRE' && Array.isArray(dossiers)) {
     const d = dossiers.find(x => x.id === t.dossierId);
     if (d && d.dateLivraisonProd) {
@@ -13502,13 +13571,13 @@ function _sviRow(d, idx){
   const endMs   = done ? (etapes.filter(s => s.state === 'done').map(s => s.endMs).filter(v => v).sort((a,b) => b-a)[0] || null) : null;
   return {
     id:d.id, numero:d.numeroDossier || d.id, client:d.client || '', produit:d.produit || '',
-    quantite:d.quantite || '', dateLiv:d.dateLivraisonProd || d.dateLivraison || '',
+    quantite:d.quantite || '', dateLiv:_delaiAffichable(d.dateLivraisonProd || d.dateLivraison || ''),
     etapes, frise, dt, pct, done, started, cur, curIdx, nbDone, nbAppl, startMs, endMs,
     totalMs: startMs ? ((endMs || Date.now()) - startMs) : 0,
-    retard: _sviRetard(d, dt, done),
+    retard: _voitDelais() ? _sviRetard(d, dt, done) : null,
     urgent: _estUrgent(d), urgentNote: _urgentNote(d),
-    dateProd: d.dateLivraisonProd || '',
-    prodLate: _sviProdLate(d, done),
+    dateProd: _delaiAffichable(d.dateLivraisonProd || ''),
+    prodLate: _voitDelais() ? _sviProdLate(d, done) : 0,
     prevenu:  _sviPrevenu(d),
     epreuve:  _sviEpreuve(d),
     statut: done ? 'done' : (started ? 'encours' : 'todo')
@@ -14073,7 +14142,7 @@ function _sviBande(r){
     +     '<div class="svi-bar"><i style="width:' + r.pct + '%"></i></div>'
     +     '<div class="svi-acc-s">' + r.nbDone + '/' + r.nbAppl + ' étape' + (r.nbAppl>1?'s':'') + ' · ' + etat + '</div>'
     +   '</div>'
-    +   '<div class="svi-acc-ech">'
+    +   (!_voitDelais() ? '' : '<div class="svi-acc-ech">'
     +     '<div class="svi-acc-lab">Livraison prévue</div>'
     +     '<div class="svi-acc-date">' + _sviIco('agenda', 14) + ' ' + _sviEsc(ech.date) + '</div>'
     +     (ech.sous
@@ -14081,7 +14150,7 @@ function _sviBande(r){
           + (r.retard ? ' title="' + _sviEsc(r.retard.title) + '"' : '') + '>'
           + (ech.late ? _sviIco('alerte', 13) + ' ' : '') + _sviEsc(ech.sous) + '</div>'
         : '')
-    +   '</div>'
+    +   '</div>')
     +   '<div class="svi-acc-go">'
     +     _clotMiniBtn(r.id, 'Clôturer')
     +     '<button type="button" class="svi-go-btn" onclick="event.stopPropagation();sviToggle(\'' + _sviEsc(r.id) + '\')">'
@@ -14847,7 +14916,9 @@ function printFeuilleTravail(shiftFilter) {
         const d = dMap[t.dossierId] || {};
         const ref = t.dossierId && String(t.dossierId).startsWith('TL_') ? 'Libre' : (t.numeroDossier || t.dossierId || '—');
         const prod = d.produit ? `${d.produit}${d.quantite ? ' ×' + d.quantite : ''}` : (t.titre || '—');
-        const ech  = d.echeance || d.dateLivraisonProd || d.dateLivraison || t.echeance || '';
+        const ech  = _voitDelais()
+          ? (d.echeance || d.dateLivraisonProd || d.dateLivraison || t.echeance || '')
+          : (t.echeance || '');
         const echStr = ech ? (_dispDate ? _dispDate(ech) : ech) : '—';
         const urg  = _estUrgent(d);
         const prio = urg ? 'Urgente' : (t.priorite || d.priorite || 'Normale');
@@ -15944,7 +16015,10 @@ function _buildAttrRow(d, idx) {
   const assigned = [...new Set(curTasks.filter(t => t.statut !== 'TERMINE').map(t => t.operateur).filter(Boolean))];
   const needsAssign = !isDone && curTasks.length === 0;
   const taskRetard  = dt.some(t => _getTacheRetardInfo(t).isRetard);
-  const ymd  = _toIsoDate(d.dateLivraisonProd || '');
+  // Masquage atelier : on coupe la date À LA SOURCE de la ligne plutôt que dans
+  // chaque cellule. `days` à null, et toute la colonne Échéance, le tri par
+  // échéance et le compte à rebours s'éteignent d'eux-mêmes.
+  const ymd  = _delaiAffichable(_toIsoDate(d.dateLivraisonProd || ''));
   const days = ymd ? _daysUntil(ymd) : null;
   const deadlineLate = days != null && days < 0;
   const hasEnCours = dt.some(t => t.statut === 'EN_COURS');
@@ -16004,7 +16078,8 @@ function _renderAttrCockpit(list) {
     ['TOUS','Tous'], ['A_ATTRIBUER','À attribuer'], ['EN_COURS','En cours'], ['RETARD','En retard'], ['TERMINE','Terminés'], ['ANNULE','Annulés']
   ].map(([k,lbl]) => `<button class="pcok-chip ${_attrFilter===k?'pcok-chip--active':''} ${(k==='A_ATTRIBUER'||k==='RETARD')?'pcok-chip--warn':''}" onclick="_attrSetFilter('${k}')">${lbl}<span class="pcok-chip-n">${cnt(k)}</span></button>`).join('');
   const sortOpts = [
-    ['echeance','Échéance'], ['retard','Retard'], ['progression','Progression'], ['client','Client'], ['priorite','Priorité'], ['etape','Étape']
+    ...(_voitDelais() ? [['echeance','Échéance']] : []),
+    ['retard','Retard'], ['progression','Progression'], ['client','Client'], ['priorite','Priorité'], ['etape','Étape']
   ].map(([k,l]) => `<option value="${k}" ${_attrSort.key===k?'selected':''}>Trier : ${l}</option>`).join('');
   const dirIcon = _attrSort.dir === 'asc' ? '↑' : '↓';
   const toolbar = `<div class="pcok-toolbar pcok-toolbar--attr">
@@ -16102,7 +16177,9 @@ function _attrWinRender(force) {
   if (!force && first === _attrWinFrom && last === _attrWinTo) return;
   _attrWinFrom = first; _attrWinTo = last;
   closeAllKebabs(); // un menu ouvert sur une ligne recyclee n'aurait plus de support
-  const cols = _attrDensity === 'detaille' ? 9 : 8;
+  // Le ressort haut/bas de la fenêtre virtuelle doit couvrir EXACTEMENT le nombre
+  // de colonnes rendues, sinon la table se décale d'une cellule.
+  const cols = (_attrDensity === 'detaille' ? 9 : 8) - (_voitDelais() ? 0 : 1);
   const pad  = h => h > 0 ? `<tr class="pcok-pad"><td colspan="${cols}" style="height:${h}px;padding:0;border:none"></td></tr>` : '';
   tb.innerHTML = pad(first * rowH)
     + _attrWinRows.slice(first, last).map(_attrRow).join('')
@@ -16129,7 +16206,7 @@ function _attrThead() {
     ${th('client','Réf / Client')}
     ${det ? th('', 'Produit') : ''}
     ${th('etape','Étape')}
-    ${th('echeance','Échéance')}
+    ${_voitDelais() ? th('echeance','Échéance') : ''}
     ${th('retard','Retard')}
     ${th('', 'Responsable')}
     ${th('progression','Prog.')}
@@ -16195,7 +16272,7 @@ function _attrRow(r) {
     <td class="pcok-td-client"><div class="pcok-client">${_pcokEsc(r.client)}</div><div class="pcok-ref">${_pcokEsc(r.ref)}</div></td>
     ${det ? `<td class="pcok-td-prod">${_pcokEsc(r.produit)||'<span class="pcok-muted">—</span>'}${r.quantite?` <span class="pcok-muted">× ${r.quantite}</span>`:''}</td>` : ''}
     <td class="pcok-td-step">${stepChip}</td>
-    <td class="pcok-td-ech">${ech}</td>
+    ${_voitDelais() ? `<td class="pcok-td-ech">${ech}</td>` : ''}
     <td class="pcok-td-ret">${retBadge}</td>
     <td class="pcok-td-resp">${resp}</td>
     <td class="pcok-td-prog">${prog}</td>
@@ -16595,7 +16672,7 @@ function _renderDossierCardGrid(list) {
 
     // Date livraison
     let dateHtml = '';
-    if (d.dateLivraison) {
+    if (_delaiAffichable(d.dateLivraison)) {
       const _iso   = _toIsoDate(d.dateLivraison);
       const dlDate = new Date(_iso + 'T00:00:00');
       const today  = new Date(); today.setHours(0,0,0,0);
@@ -17715,6 +17792,11 @@ function _batDossierDeadline(d){
       : commandes.find(x => String(x.id) === String(d.sourceId));
   }
   const raw = (src && (src.dateLivraison || src.deliveryDate)) || d.dateLivraison || d.deliveryDate || '';
+  // L'atelier n'a pas droit à l'échéance de livraison — et un calendrier posé
+  // dessus la lui rendrait, case par case. Pour lui, les épreuves se rangent sur
+  // la DATE DE BAT, qui reste visible : c'est un rendez-vous, pas un délai, et
+  // c'est de toute façon le vrai repère de la PAO.
+  if (!_voitDelais()) return _toIsoDate((src && src.dateBAT) || d.dateBAT || '') || '';
   return _toIsoDate(raw) || '';
 }
 // Un événement BAT = un dossier avec ≥1 BAT, positionné sur son échéance.
@@ -17803,7 +17885,7 @@ function renderBatCalendar(){
       <span><i style="background:${BAT_STATES.commercial.color}"></i>À envoyer</span>
       <span><i style="background:${BAT_STATES.client.color}"></i>Attente client</span>
       <span><i style="background:${BAT_STATES.valide.color}"></i>Validé</span>
-      <span class="bcal-legend-hint">Positionné sur l'échéance de livraison du dossier</span>
+      <span class="bcal-legend-hint">${_voitDelais() ? "Positionné sur l'échéance de livraison du dossier" : 'Positionné sur la date de BAT du dossier'}</span>
     </div>
     <div class="bcal-grid">${head}<div class="cal-days">${grid}</div></div>
     ${noDateHtml}`;
@@ -17993,12 +18075,12 @@ function renderAttrPanel(tachesD, commentsD = []) {
         <span style="font-size:12px;font-weight:700;color:#1d4ed8">BAT : ${new Date(_bat+'T00:00:00').toLocaleDateString('fr-FR',{weekday:'short',day:'2-digit',month:'short'})}</span>
         ${(()=>{const dd=_daysUntil(_bat);return dd==null?'':`<span style="font-size:11px;font-weight:800;color:${dd<0?'#dc2626':dd<=2?'#e8834a':'#1a4a3a'}">${dd<0?Math.abs(dd)+'j de retard':dd===0?"aujourd'hui":dd===1?'demain':dd+'j restants'}</span>`;})()}
       </div>` : ''; })()}
-      ${(() => { const _ldc = _toIsoDate(d.dateLivraison); return _ldc ? `<div style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:9px;background:#e8f4f0;border:1px solid rgba(26,74,58,.25)">
+      ${(() => { const _ldc = _delaiAffichable(_toIsoDate(d.dateLivraison)); return _ldc ? `<div style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:9px;background:#e8f4f0;border:1px solid rgba(26,74,58,.25)">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="#1a4a3a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
         <span style="font-size:12px;font-weight:700;color:#1a4a3a">Livraison client : ${new Date(_ldc+'T00:00:00').toLocaleDateString('fr-FR',{weekday:'short',day:'2-digit',month:'short'})}</span>
         ${(()=>{const dd=_daysUntil(_ldc);return dd==null?'':`<span style="font-size:11px;font-weight:800;color:${dd<0?'#dc2626':dd<=2?'#e8834a':'#1a4a3a'}">${dd<0?Math.abs(dd)+'j de retard':dd===0?"aujourd'hui":dd===1?'demain':dd+'j restants'}</span>`;})()}
       </div>` : ''; })()}
-      ${(() => { const _prd = _toIsoDate(d.dateLivraisonProd); return _prd ? `<div style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:9px;background:#fff0e6;border:1px solid rgba(232,131,74,.3)">
+      ${(() => { const _prd = _delaiAffichable(_toIsoDate(d.dateLivraisonProd)); return _prd ? `<div style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:9px;background:#fff0e6;border:1px solid rgba(232,131,74,.3)">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="#e8834a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="3" width="15" height="13"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/></svg>
         <span style="font-size:12px;font-weight:700;color:#c2410c">Livraison production : ${new Date(_prd+'T00:00:00').toLocaleDateString('fr-FR',{weekday:'short',day:'2-digit',month:'short'})}</span>
         ${(()=>{const dd=_daysUntil(_prd);return dd==null?'':`<span style="font-size:11px;font-weight:800;color:${dd<0?'#dc2626':dd<=2?'#e8834a':'#1a4a3a'}">${dd<0?Math.abs(dd)+'j de retard':dd===0?"aujourd'hui":dd===1?'demain':dd+'j restants'}</span>`;})()}
@@ -18163,8 +18245,8 @@ function printFicheTravailDossier(dossierId) {
   }
   const client     = (src && (src.clientName || src.client)) || d.client || '—';
   const commercial = _resolveOperatorLabel((src && src.caissier) || d.caissier || d.commercial || '') || '—';
-  const prodIso = _toIsoDate((src && src.dateLivraisonProd) || d.dateLivraisonProd || '');
-  const livIso  = _toIsoDate((src && (src.dateLivraison || src.deliveryDate)) || d.dateLivraison || '');
+  const prodIso = _delaiAffichable(_toIsoDate((src && src.dateLivraisonProd) || d.dateLivraisonProd || ''));
+  const livIso  = _delaiAffichable(_toIsoDate((src && (src.dateLivraison || src.deliveryDate)) || d.dateLivraison || ''));
   const dProd = _dispDate(prodIso) || '—';
   const dLiv  = _dispDate(livIso)  || '—';
   const gap   = (prodIso && livIso) ? _calGapDays(prodIso, livIso) : null;
@@ -18421,7 +18503,7 @@ function printDossier(dossierId) {
           <span style="background:${prioBg};color:${prioColor};font-size:8.5pt;font-weight:700;padding:2px 10px;border-radius:10px">${d.priorite || 'Normale'}</span>
         </div>
         ${d.dateBAT ? `<div style="margin-top:9px;padding-top:7px;border-top:1px dashed #e5e3df"><div style="font-size:8.5pt;font-weight:700;color:#2563eb;text-transform:uppercase;letter-spacing:.06em">BAT (épreuve)</div><div style="font-size:11pt;font-weight:800;color:#1d4ed8;margin-top:2px;line-height:1.2">${new Date(d.dateBAT+'T00:00:00').toLocaleDateString('fr-FR',{weekday:'long',day:'2-digit',month:'long',year:'numeric'})}</div></div>` : ''}
-        ${d.dateLivraisonProd ? `<div style="margin-top:9px;padding-top:7px;border-top:1px dashed #e5e3df"><div style="font-size:8.5pt;font-weight:700;color:#e8834a;text-transform:uppercase;letter-spacing:.06em">Livraison production</div><div style="font-size:11pt;font-weight:800;color:#c2410c;margin-top:2px;line-height:1.2">${new Date(d.dateLivraisonProd+'T00:00:00').toLocaleDateString('fr-FR',{weekday:'long',day:'2-digit',month:'long',year:'numeric'})}</div></div>` : ''}
+        ${_delaiAffichable(d.dateLivraisonProd) ? `<div style="margin-top:9px;padding-top:7px;border-top:1px dashed #e5e3df"><div style="font-size:8.5pt;font-weight:700;color:#e8834a;text-transform:uppercase;letter-spacing:.06em">Livraison production</div><div style="font-size:11pt;font-weight:800;color:#c2410c;margin-top:2px;line-height:1.2">${new Date(d.dateLivraisonProd+'T00:00:00').toLocaleDateString('fr-FR',{weekday:'long',day:'2-digit',month:'long',year:'numeric'})}</div></div>` : ''}
       </div>
       ${asideHtml}
     </div>
@@ -18528,7 +18610,7 @@ function openAttrib(etapeCode, etapeLabel) {
   if (_attribEch) _attribEch.value = '';
   const _attribEchHint = document.getElementById('attribEcheanceHint');
   if (_attribEchHint){
-    const _ref = _toIsoDate(selectedDossier.dateLivraisonProd || '') || _toIsoDate(selectedDossier.dateLivraison || '');
+    const _ref = _delaiAffichable(_toIsoDate(selectedDossier.dateLivraisonProd || '') || _toIsoDate(selectedDossier.dateLivraison || ''));
     _attribEchHint.textContent = _ref ? `Dossier attendu pour le ${_dispDate(_ref)}` : '';
   }
   // Présélection de l'équipe selon l'heure courante (l'admin peut changer).
@@ -18733,7 +18815,7 @@ function openTacheEcheance(tacheId){
   const hint = document.getElementById('echeanceHint');
   if (hint){
     const d = _dossierParId(t.dossierId);
-    const ref = d ? (_toIsoDate(d.dateLivraisonProd || '') || _toIsoDate(d.dateLivraison || '')) : '';
+    const ref = d ? _delaiAffichable(_toIsoDate(d.dateLivraisonProd || '') || _toIsoDate(d.dateLivraison || '')) : '';
     hint.textContent = ref
       ? `Le dossier est attendu pour le ${_dispDate(ref)} — l'échéance de l'étape doit tomber avant.`
       : "Ce dossier n'a pas de date de production : l'échéance de l'étape est la seule repère.";
@@ -19289,6 +19371,9 @@ function setProdDateProd(v) {
 
 // Même contrôle dans les deux vues : raccourcis de période + date précise.
 function _prodDateProdControls() {
+  // Filtrer sur la date de production, c'est la lire : « Demain » renvoie 3
+  // dossiers, et l'atelier a reconstitué l'horizon sans voir une seule date.
+  if (!_voitDelais()) return '';
   const iso  = _estDateIso(_prodDateProd) ? _prodDateProd : '';
   const chip = (k, lbl) => `<button class="pdp-chip ${_prodDateProd === k ? 'pdp-chip--on' : ''}" onclick="setProdDateProd('${k}')">${lbl}</button>`;
   return `<span class="pdp" title="Filtrer sur la date de production">
@@ -20760,8 +20845,12 @@ function _collectDeliveries() {
       mode:       c.deliveryMode === 'livraison' ? 'livraison' : 'retrait',
       address:    c.adresseLivraison || '',
       notes:      c.notes || '',
-      dateClient: _toIsoDate(c.dateLivraison || ''),
-      dateProd:   _toIsoDate(c.dateLivraisonProd || ''),
+      // Masquage atelier posé ICI, à la source : cette collecte alimente Livraisons,
+      // le Calendrier, le planning imprimé et « Travaux du jour ». Une seule coupure
+      // vaut mieux que la même condition recopiée dans chaque cellule — et aucun
+      // écran futur ne peut la contourner par oubli.
+      dateClient: _delaiAffichable(_toIsoDate(c.dateLivraison || '')),
+      dateProd:   _delaiAffichable(_toIsoDate(c.dateLivraisonProd || '')),
       poles:      _normPoles(c.poles),
       dossierId:  c.dossierId || '',
       reste:      Math.max(0, (Number(c.total) || 0)
@@ -20784,7 +20873,7 @@ function _collectDeliveries() {
       mode:       r.deliveryMode === 'livraison' ? 'livraison' : 'retrait',
       address:    r.deliveryAddress || '',
       notes:      r.notes || '',
-      dateClient: _toIsoDate(r.deliveryDate || ''),
+      dateClient: _delaiAffichable(_toIsoDate(r.deliveryDate || '')),
       dateProd:   '',
       poles:      _normPoles(r.poles),
       dossierId:  r.dossierId || '',
@@ -24273,6 +24362,7 @@ function _planningProdRows(f) {
 let _planningProdSel = '';
 
 function openPlanningProdModal() {
+  if (!_voitDelais()) { showToast("Le planning de production n'est pas accessible depuis ce poste", 'error'); return; }
   _planningProdSel = _prodDateProd;
   _renderPlanningProdOptions();
   openModal('planningProdModal');
@@ -24309,6 +24399,9 @@ function confirmPlanningProd() {
 // échéance = date de production, étape en cours et responsable en clair, et AUCUN
 // montant (la feuille circule entre les postes).
 function printPlanningProduction(filtre) {
+  // Garde-fou : cette fiche EST un échéancier. Le bouton est déjà masqué à
+  // l'atelier (.delais-only) ; ceci couvre les appels par un autre chemin.
+  if (!_voitDelais()) { showToast("Le planning de production n'est pas accessible depuis ce poste", 'error'); return; }
   const f = (filtre === undefined) ? _prodDateProd : filtre;
   const rows = _planningProdRows(f);
   if (!rows.length) { showToast('Aucune commande en production sur cette période', 'error'); return; }
@@ -25514,6 +25607,8 @@ function _prodDeadlineChip(ymd) {
 // Dossiers ayant une date de livraison PRODUCTION, triés par urgence. Rendu en haut de la
 // page Production pour tous les rôles → chaque opérateur voit l'échéancier de l'atelier.
 function _buildProdDeadlines() {
+  // Section entièrement faite de dates de production : elle disparaît pour l'atelier.
+  if (!_voitDelais()) return '';
   if (!Array.isArray(dossiers)) return '';
   // Cloisonnement : un opérateur ne voit QUE les échéances des dossiers où il a une tâche
   // (et seulement son nom). admin / chef d'atelier / commercial voient toutes les échéances.
@@ -25712,7 +25807,7 @@ function renderTaches() {
           ${client}
           ${produit}
           ${(() => { const ph = _dossierEpreuvePhase(dossierId); return ph ? `<span class="prod-phase-badge prod-phase-badge--${ph}">${ph==='simulation'?'🎨 Simulation':'🧾 BAT'}</span>` : ''; })()}
-          ${d && d.dateLivraisonProd ? _prodDeadlineChip(d.dateLivraisonProd) : ''}
+          ${d && _delaiAffichable(d.dateLivraisonProd) ? _prodDeadlineChip(d.dateLivraisonProd) : ''}
         </div>
         <div class="prod-group-right">
           <span style="font-size:11px;font-weight:600;color:var(--color-text-muted)">${doneCount}/${total}</span>
@@ -34265,4 +34360,492 @@ function exportCatalogueCsv() {
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
   URL.revokeObjectURL(url);
   showToast(list.length + ' articles exportés', 'success');
+}
+
+// ════════════════════════════════════════════════════════════
+// TRAVAUX DU JOUR — où le mois devient des journées
+// ════════════════════════════════════════════════════════════
+// Les dates d'horizon sont masquées à l'atelier (cf. _voitDelais) : il ne reste
+// plus un seul écran où un opérateur puisse lire « livraison dans un mois » et
+// se donner un mois. Mais retirer l'horizon ne suffit pas — il faut le remplacer.
+// C'est le rôle de cette page : le responsable de production et les commerciaux
+// y prennent les commandes une à une et leur donnent UN JOUR, puis un ORDRE DE
+// PASSAGE dans ce jour. Même quand la livraison est dans trois semaines.
+//
+// Deux colonnes, et c'est tout :
+//   · à gauche  — ce qui n'a pas encore de jour ; on coche, on date en lot ;
+//   · à droite  — la journée choisie, numérotée 1, 2, 3… dans l'ordre réel.
+//
+// Ce qui est écrit : `dateLivraisonProd` (col. 23 de la feuille Commandes) et
+// `rangProd` (col. 35). Le dossier de production lié reçoit la même date, donc
+// l'Attribution, le Kanban et les fiches la voient immédiatement.
+//
+// Périmètre : les COMMANDES. Une réservation ne porte pas de date de production
+// dans la feuille — lui en donner une demanderait une colonne de plus côté
+// Réservations, et ce n'est pas ce qui a été demandé.
+// ════════════════════════════════════════════════════════════
+
+let _tjJour   = '';          // journée affichée (ISO) — vide = aujourd'hui
+let _tjSel    = new Set();   // ids des commandes cochées à gauche
+let _tjQ      = '';          // recherche (client, référence, article)
+let _tjPortee = 'SANS';      // SANS = sans jour | TOUTES = toutes les commandes en cours
+let _tjOuvert = new Set();   // ids des commandes dont le détail est déplié
+
+// AUCUN MONTANT SUR CETTE PAGE — décision de la direction. On y organise la
+// production : il faut le client, la quantité, la date promise, les articles et
+// les travaux du dossier. Le prix, l'acompte et le reste dû ne servent à rien
+// pour poser une journée d'atelier, et la feuille de la journée circule.
+
+function _tjJourCourant(){ return _estDateIso(_tjJour) ? _tjJour : _isoToday(); }
+// « travail » est irrégulier : son pluriel n'est pas « travailx ».
+function _tjNTravaux(n){ return n + (n > 1 ? ' travaux' : ' travail'); }
+function _tjEsc(v){ return String(v == null ? '' : v).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+// Libellé long d'une journée : « lundi 16 décembre 2026 ».
+function _tjJourLabel(iso){
+  const d = new Date(iso + 'T00:00:00');
+  if (isNaN(d.getTime())) return iso;
+  const s = d.toLocaleDateString('fr-FR', { weekday:'long', day:'numeric', month:'long', year:'numeric' });
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+// Commandes en cours de production : ni annulées, ni finalisées, et dont le
+// dossier n'a pas été abandonné. Une commande soldée n'a plus de jour à recevoir.
+function _tjCommandes(){
+  const dossiersParSource = new Map();
+  (Array.isArray(dossiers) ? dossiers : []).forEach(d => {
+    if (d && d.sourceType === 'commande' && d.sourceId != null)
+      dossiersParSource.set(String(d.sourceId), d);
+  });
+  return (Array.isArray(commandes) ? commandes : [])
+    .filter(c => c && c.status !== 'cancelled' && c.status !== 'completed')
+    .map(c => {
+      const dos = dossiersParSource.get(String(c.id)) || null;
+      return {
+        c, id: c.id, dos,
+        ref:      (dos && dos.numeroDossier) || ('CMD-' + String(c.id).slice(-4)),
+        client:   c.clientName || c.client || 'Client',
+        contact:  c.clientContact || '',
+        produit:  (c.items || []).map(i => i.name).filter(Boolean).join(', ') || '—',
+        items:    Array.isArray(c.items) ? c.items : [],
+        qty:      (c.items || []).reduce((s, i) => s + (Number(i.qty) || 0), 0),
+        mode:     c.deliveryMode === 'livraison' ? 'livraison' : 'retrait',
+        adresse:  c.adresseLivraison || '',
+        notes:    c.notes || '',
+        poles:    _normPoles(c.poles),
+        commercial: _resolveOperatorLabel(c.caissier || '') || '',
+        dateCmd:  c.date || '',
+        prod:     _toIsoDate(c.dateLivraisonProd || ''),
+        client_d: _toIsoDate(c.dateLivraison || ''),
+        bat:      _toIsoDate(c.dateBAT || ''),
+        rang:     Number(c.rangProd) || 0,
+        urgent:   dos ? _estUrgent(dos) : false,
+      };
+    })
+    .filter(r => !(r.dos && _dossierAnnule(r.dos)));
+}
+
+function _tjMatchQ(r){
+  if (!_tjQ) return true;
+  const q = _tjQ.toLowerCase();
+  return (r.client + ' ' + r.ref + ' ' + r.produit).toLowerCase().includes(q);
+}
+
+// Détail d'une commande, déplié sous sa ligne. Tout ce qu'il faut pour décider
+// d'une journée d'atelier — et rien d'autre : pas un prix, pas un acompte, pas
+// un reste dû. Les travaux déjà attribués y figurent, parce qu'une commande dont
+// la PAO n'a pas commencé ne se place pas le même jour qu'une commande en finition.
+function _tjDetailHtml(r){
+  const l = (lab, val) => val ? `<div class="tj-d-f"><span class="tj-d-k">${lab}</span><span class="tj-d-v">${val}</span></div>` : '';
+
+  const articles = r.items.length
+    ? `<ul class="tj-d-items">${r.items.map(it => `<li><b>${_tjEsc(it.name || '—')}</b> <span class="tj-d-q">× ${Number(it.qty) || 1}</span>${
+        it.perso ? `<div class="tj-d-perso">${_tjEsc(it.perso)}</div>` : ''}</li>`).join('')}</ul>`
+    : '<span class="tj-d-vide">Aucun article détaillé</span>';
+
+  const poles = r.poles && r.poles.length
+    ? r.poles.map(k => `<span class="tj-pole" style="border-color:${_poleColor(k)};color:${_poleColor(k)}">${_tjEsc(_poleLabel(k))}</span>`).join('')
+    : '';
+
+  // Travaux du dossier : étape, qui la tient, où elle en est, pour quel jour.
+  let travaux = '<span class="tj-d-vide">Aucun dossier de production lié</span>';
+  if (r.dos) {
+    const dt = _tachesEff(r.dos);
+    travaux = dt.length
+      ? `<ul class="tj-d-tasks">${dt
+          .slice()
+          .sort((a, b) => ETAPES_CONFIG.findIndex(e => e.code === a.etapeCode) - ETAPES_CONFIG.findIndex(e => e.code === b.etapeCode))
+          .map(t => {
+            const e  = ETAPES_CONFIG.find(x => x.code === t.etapeCode);
+            const st = t.statut === 'TERMINE' ? ['Terminé', '#16a34a']
+                     : t.statut === 'EN_COURS' ? ['En cours', '#d97706']
+                     : ['À faire', '#2563eb'];
+            return `<li>
+              <span class="tj-d-etape" style="color:${e ? e.color : '#78716c'};background:${(e ? e.color : '#78716c')}15">${_tjEsc((e && e.short) || t.etapeLabel || t.etapeCode || '—')}</span>
+              <span class="tj-d-op">${_tjEsc(t.operateur || 'Non assigné')}</span>
+              <span class="tj-d-st" style="color:${st[1]};background:${st[1]}15">${st[0]}</span>
+              ${t.echeance ? `<span class="tj-d-ech">pour le ${_tjEsc(_dispDate(t.echeance) || t.echeance)}</span>` : ''}
+            </li>`;
+          }).join('')}</ul>`
+      : '<span class="tj-d-vide">Aucune étape attribuée — à faire dans Attribution</span>';
+  }
+
+  return `<div class="tj-detail">
+    <div class="tj-d-grid">
+      ${l('Client', _tjEsc(r.client) + (r.contact ? ' · ' + _tjEsc(r.contact) : ''))}
+      ${l('Quantité totale', r.qty ? '<b>' + r.qty + '</b> unité' + (r.qty > 1 ? 's' : '') : '')}
+      ${l('Livraison client', r.client_d ? _tjEsc(_dispDate(r.client_d)) : '<span class="tj-d-vide">non fixée</span>')}
+      ${l('BAT', r.bat ? _tjEsc(_dispDate(r.bat)) : '')}
+      ${/* « Remise » désigne AUSSI la ristourne dans le reste de l'app : sur une page
+            sans aucun montant, ce mot serait lu comme une somme. */''}
+      ${l('Mode de retrait', r.mode === 'livraison' ? ('Livraison' + (r.adresse ? ' — ' + _tjEsc(r.adresse) : '')) : 'Retrait boutique')}
+      ${l('Commande passée le', r.dateCmd ? _tjEsc(_dispDate(_toIsoDate(r.dateCmd)) || r.dateCmd) : '')}
+      ${l('Commercial', _tjEsc(r.commercial))}
+      ${l('Dossier', r.dos ? _tjEsc(r.dos.numeroDossier || r.dos.id) : '')}
+    </div>
+    ${poles ? `<div class="tj-d-bloc"><div class="tj-d-t">Pôles atelier</div><div class="tj-d-poles">${poles}</div></div>` : ''}
+    <div class="tj-d-bloc"><div class="tj-d-t">Articles</div>${articles}</div>
+    <div class="tj-d-bloc"><div class="tj-d-t">Travaux du dossier</div>${travaux}</div>
+    ${r.notes ? `<div class="tj-d-bloc"><div class="tj-d-t">Notes de la commande</div><p class="tj-d-notes">${_tjEsc(r.notes)}</p></div>` : ''}
+  </div>`;
+}
+
+// Chevron d'ouverture du détail.
+function _tjChev(id){
+  const on = _tjOuvert.has(String(id));
+  return `<button class="tj-ibtn tj-chev${on ? ' tj-chev--on' : ''}" onclick="event.stopPropagation();tjBasculerDetail('${_tjEsc(id)}')"
+      aria-expanded="${on}" title="${on ? 'Masquer' : 'Voir'} le détail de la commande">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+    </button>`;
+}
+
+// Pastille d'urgence CLIENT, côté planification uniquement : c'est elle qui dit
+// au responsable quel travail ne peut pas attendre la semaine prochaine.
+function _tjChipClient(iso){
+  if (!iso) return '<span class="tj-chip tj-chip--none">Pas de date client</span>';
+  const n = _daysUntil(iso);
+  const cls = n == null ? '' : n < 0 ? ' tj-chip--late' : n <= 3 ? ' tj-chip--soon' : '';
+  const txt = n == null ? _dispDate(iso)
+    : n < 0  ? _dispDate(iso) + ' · ' + Math.abs(n) + ' j de retard'
+    : n === 0 ? _dispDate(iso) + " · aujourd'hui"
+    : n === 1 ? _dispDate(iso) + ' · demain'
+    : _dispDate(iso) + ' · dans ' + n + ' j';
+  return `<span class="tj-chip${cls}">Client : ${_tjEsc(txt)}</span>`;
+}
+
+function renderTravauxJour(){
+  const host = document.getElementById('tjContainer');
+  if (!host) return;
+  const jour  = _tjJourCourant();
+  const rows  = _tjCommandes();
+  const duJour = rows.filter(r => r.prod === jour)
+    .sort((a, b) => (a.rang || 9999) - (b.rang || 9999) || a.ref.localeCompare(b.ref, 'fr'));
+  const sansJour = rows.filter(r => !r.prod);
+  const pool = (_tjPortee === 'SANS' ? sansJour : rows.filter(r => r.prod !== jour))
+    .filter(_tjMatchQ)
+    .sort((a, b) => {
+      // Les plus urgents pour le client d'abord : c'est l'ordre dans lequel on
+      // veut les placer, pas l'ordre d'arrivée des commandes.
+      const da = a.client_d ? _daysUntil(a.client_d) : 9999;
+      const db = b.client_d ? _daysUntil(b.client_d) : 9999;
+      return (da == null ? 9999 : da) - (db == null ? 9999 : db);
+    });
+
+  // Une sélection ne survit pas à ce qui a quitté la pile (déjà placé ailleurs).
+  const visibles = new Set(pool.map(r => String(r.id)));
+  [..._tjSel].forEach(id => { if (!visibles.has(String(id))) _tjSel.delete(id); });
+
+  host.innerHTML = _tjBarreJour(jour, duJour.length, sansJour.length)
+    + `<div class="tj-grid">${_tjPanneauPool(pool, sansJour.length, rows.length)}${_tjPanneauJour(jour, duJour)}</div>`;
+  _tjSyncBadge(sansJour.length);
+}
+
+// ── Barre de navigation entre les journées ──────────────────
+function _tjBarreJour(jour, nJour, nSans){
+  const ico = p => `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
+  const auj = jour === _isoToday();
+  return `<div class="tj-daybar">
+    <button class="tj-nav" onclick="tjDecalerJour(-1)" title="Journée précédente">${ico('<polyline points="15 18 9 12 15 6"/>')}</button>
+    <div class="tj-daylbl">
+      <div class="tj-dayname">${_tjEsc(_tjJourLabel(jour))}${auj ? ' <span class="tj-today">aujourd&rsquo;hui</span>' : ''}</div>
+      <div class="tj-daysub">${_tjNTravaux(nJour)} plac&eacute;${nJour > 1 ? 's' : ''} ce jour · ${nSans} commande${nSans > 1 ? 's' : ''} sans jour</div>
+    </div>
+    <button class="tj-nav" onclick="tjDecalerJour(1)" title="Journée suivante">${ico('<polyline points="9 18 15 12 9 6"/>')}</button>
+    <div class="tj-daytools">
+      <input type="date" class="select-input" value="${jour}" onchange="tjAllerAuJour(this.value)" />
+      ${auj ? '' : `<button class="tj-btn-ghost" onclick="tjAllerAuJour('')">Aujourd'hui</button>`}
+      <button class="tj-btn-ghost" onclick="tjImprimerJour()" title="Imprimer la feuille de la journée">${ico('<polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/>')} Imprimer</button>
+    </div>
+  </div>`;
+}
+
+// ── Colonne gauche : la pile à placer ───────────────────────
+function _tjPanneauPool(pool, nSans, nTotal){
+  const nSel = _tjSel.size;
+  const lignes = pool.length ? pool.map(r => {
+    const coche = _tjSel.has(String(r.id));
+    const ouvert = _tjOuvert.has(String(r.id));
+    return `<div class="tj-wrap${ouvert ? ' tj-wrap--open' : ''}">
+      <div class="tj-row ${coche ? 'tj-row--sel' : ''}">
+        <label class="tj-check" title="Sélectionner pour dater en lot">
+          <input type="checkbox" ${coche ? 'checked' : ''} onchange="tjCocher('${_tjEsc(r.id)}', this.checked)" />
+        </label>
+        <div class="tj-row-main" onclick="tjBasculerDetail('${_tjEsc(r.id)}')">
+          <div class="tj-row-top">
+            <span class="tj-ref">${_tjEsc(r.ref)}</span>
+            ${r.urgent ? '<span class="tj-urg">URGENT</span>' : ''}
+            <span class="tj-client">${_tjEsc(r.client)}</span>
+            ${r.mode === 'livraison' ? '<span class="tj-mode">Livraison</span>' : '<span class="tj-mode tj-mode--ret">Retrait</span>'}
+          </div>
+          <div class="tj-row-sub">${_tjEsc(r.produit)}${r.qty ? ' <b>×' + r.qty + '</b>' : ''}</div>
+          <div class="tj-row-chips">
+            ${_tjChipClient(r.client_d)}
+            ${r.bat ? `<span class="tj-chip tj-chip--bat">BAT : ${_tjEsc(_dispDate(r.bat))}</span>` : ''}
+            ${r.prod ? `<span class="tj-chip tj-chip--placed">Plac&eacute; le ${_tjEsc(_dispDate(r.prod))}</span>` : ''}
+            ${(r.poles || []).map(k => `<span class="tj-pole" style="border-color:${_poleColor(k)};color:${_poleColor(k)}">${_tjEsc(_poleLabel(k))}</span>`).join('')}
+          </div>
+        </div>
+        <div class="tj-row-act">${_tjChev(r.id)}</div>
+      </div>
+      ${ouvert ? _tjDetailHtml(r) : ''}
+    </div>`;
+  }).join('') : `<div class="tj-empty">
+      <div class="tj-empty-ico"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></div>
+      <p class="tj-empty-t">${_tjQ ? 'Aucune commande ne correspond' : 'Toutes les commandes ont un jour'}</p>
+      <p class="tj-empty-s">${_tjQ ? 'Essayez un autre nom de client ou de r&eacute;f&eacute;rence.' : 'Rien ne traîne : la production est enti&egrave;rement planifi&eacute;e.'}</p>
+    </div>`;
+
+  return `<section class="tj-pane">
+    <header class="tj-pane-head">
+      <div>
+        <h2 class="tj-pane-t">&Agrave; placer</h2>
+        <p class="tj-pane-s">${nSans} sans jour sur ${nTotal} commande${nTotal > 1 ? 's' : ''} en cours</p>
+      </div>
+      <div class="tj-seg">
+        <button class="tj-seg-b ${_tjPortee === 'SANS' ? 'tj-seg-b--on' : ''}" onclick="tjPortee('SANS')">Sans jour</button>
+        <button class="tj-seg-b ${_tjPortee === 'TOUTES' ? 'tj-seg-b--on' : ''}" onclick="tjPortee('TOUTES')">Toutes</button>
+      </div>
+    </header>
+    <div class="tj-search">
+      <input type="text" class="select-input" placeholder="Rechercher un client, une r&eacute;f&eacute;rence, un article…"
+             value="${_tjEsc(_tjQ)}" oninput="tjChercher(this.value)" />
+      ${pool.length ? `<button class="tj-btn-ghost" onclick="tjToutCocher()">${nSel === pool.length ? 'Tout d&eacute;cocher' : 'Tout cocher'}</button>` : ''}
+    </div>
+    <div class="tj-list">${lignes}</div>
+    ${nSel ? `<div class="tj-bulk">
+      <span class="tj-bulk-n">${nSel} s&eacute;lectionn&eacute;e${nSel > 1 ? 's' : ''}</span>
+      <input type="date" id="tjBulkDate" class="select-input" value="${_tjJourCourant()}" />
+      <button class="tj-btn-primary" onclick="tjPlacerSelection()">Placer sur ce jour</button>
+      <button class="tj-btn-ghost" onclick="tjViderSelection()">Annuler</button>
+    </div>` : ''}
+  </section>`;
+}
+
+// ── Colonne droite : la journée, dans l'ordre ───────────────
+function _tjPanneauJour(jour, duJour){
+  const ico = p => `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
+  const lignes = duJour.length ? duJour.map((r, i) => {
+    const ouvert = _tjOuvert.has(String(r.id));
+    return `
+    <div class="tj-wrap${ouvert ? ' tj-wrap--open' : ''}">
+      <div class="tj-row tj-row--jour">
+        <span class="tj-rang">${i + 1}</span>
+        <div class="tj-row-main" onclick="tjBasculerDetail('${_tjEsc(r.id)}')">
+          <div class="tj-row-top">
+            <span class="tj-ref">${_tjEsc(r.ref)}</span>
+            ${r.urgent ? '<span class="tj-urg">URGENT</span>' : ''}
+            <span class="tj-client">${_tjEsc(r.client)}</span>
+            ${r.mode === 'livraison' ? '<span class="tj-mode">Livraison</span>' : '<span class="tj-mode tj-mode--ret">Retrait</span>'}
+          </div>
+          <div class="tj-row-sub">${_tjEsc(r.produit)}${r.qty ? ' <b>×' + r.qty + '</b>' : ''}</div>
+          <div class="tj-row-chips">
+            ${_tjChipClient(r.client_d)}
+            ${r.bat ? `<span class="tj-chip tj-chip--bat">BAT : ${_tjEsc(_dispDate(r.bat))}</span>` : ''}
+            ${(r.poles || []).map(k => `<span class="tj-pole" style="border-color:${_poleColor(k)};color:${_poleColor(k)}">${_tjEsc(_poleLabel(k))}</span>`).join('')}
+          </div>
+        </div>
+        <div class="tj-row-act">
+          ${_tjChev(r.id)}
+          <button class="tj-ibtn" ${i === 0 ? 'disabled' : ''} onclick="tjMonter('${_tjEsc(r.id)}')" title="Monter dans l'ordre de passage">${ico('<polyline points="18 15 12 9 6 15"/>')}</button>
+          <button class="tj-ibtn" ${i === duJour.length - 1 ? 'disabled' : ''} onclick="tjDescendre('${_tjEsc(r.id)}')" title="Descendre dans l'ordre de passage">${ico('<polyline points="6 9 12 15 18 9"/>')}</button>
+          <button class="tj-ibtn tj-ibtn--danger" onclick="tjRetirer('${_tjEsc(r.id)}')" title="Retirer de cette journ&eacute;e">${ico('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>')}</button>
+        </div>
+      </div>
+      ${ouvert ? _tjDetailHtml(r) : ''}
+    </div>`;
+  }).join('') : `<div class="tj-empty">
+      <div class="tj-empty-ico"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg></div>
+      <p class="tj-empty-t">Aucun travail pr&eacute;vu ce jour</p>
+      <p class="tj-empty-s">Cochez des commandes &agrave; gauche, puis placez-les sur cette journ&eacute;e.</p>
+    </div>`;
+
+  return `<section class="tj-pane tj-pane--jour">
+    <header class="tj-pane-head">
+      <div>
+        <h2 class="tj-pane-t">Journ&eacute;e du ${_tjEsc(_dispDate(jour) || jour)}</h2>
+        <p class="tj-pane-s">${_tjNTravaux(duJour.length)} · dans l'ordre de passage</p>
+      </div>
+    </header>
+    <div class="tj-list">${lignes}</div>
+  </section>`;
+}
+
+// ── Badge du menu : ce qui attend encore un jour ────────────
+function _tjSyncBadge(n){
+  const b = document.getElementById('navTjBadge');
+  if (!b) return;
+  if (n > 0) { b.textContent = n; b.style.display = ''; } else b.style.display = 'none';
+}
+
+// ── Interactions ────────────────────────────────────────────
+function tjDecalerJour(n){ _tjJour = _isoShift(_tjJourCourant(), n); renderTravauxJour(); }
+function tjAllerAuJour(v){ _tjJour = _estDateIso(v) ? v : ''; renderTravauxJour(); }
+function tjPortee(p){ _tjPortee = p === 'TOUTES' ? 'TOUTES' : 'SANS'; _tjSel.clear(); renderTravauxJour(); }
+function tjChercher(v){
+  _tjQ = String(v || '').trim();
+  // Rendu différé : retaper la liste à chaque frappe ferait perdre le curseur.
+  clearTimeout(window._tjQTimer);
+  window._tjQTimer = setTimeout(() => {
+    renderTravauxJour();
+    const i = document.querySelector('.tj-search input');
+    if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+  }, 220);
+}
+function tjBasculerDetail(id){
+  const k = String(id);
+  if (_tjOuvert.has(k)) _tjOuvert.delete(k); else _tjOuvert.add(k);
+  renderTravauxJour();
+}
+function tjCocher(id, on){ if (on) _tjSel.add(String(id)); else _tjSel.delete(String(id)); renderTravauxJour(); }
+function tjViderSelection(){ _tjSel.clear(); renderTravauxJour(); }
+function tjToutCocher(){
+  const jour = _tjJourCourant();
+  const rows = _tjCommandes();
+  const pool = (_tjPortee === 'SANS' ? rows.filter(r => !r.prod) : rows.filter(r => r.prod !== jour)).filter(_tjMatchQ);
+  if (_tjSel.size === pool.length) _tjSel.clear();
+  else pool.forEach(r => _tjSel.add(String(r.id)));
+  renderTravauxJour();
+}
+
+// Écriture d'une commande : date de production + rang, rien d'autre. Même chemin
+// que _editCommandeDate (répercussion sur le dossier lié, puis Sheet), pour que
+// les deux écrans produisent exactement le même résultat.
+function _tjEcrire(id, iso, rang){
+  const c = (Array.isArray(commandes) ? commandes : []).find(x => String(x.id) === String(id));
+  if (!c) return null;
+  c.dateLivraisonProd = iso || '';
+  c.rangProd = Number(rang) || 0;
+  // Protège l'édition d'un écrasement par un rechargement GAS périmé (même garde
+  // que l'édition de date classique).
+  c._dateEditedAt = Date.now();
+  const dos = (Array.isArray(dossiers) ? dossiers : [])
+    .find(d => d.sourceType === 'commande' && String(d.sourceId) === String(c.id));
+  if (dos) dos.dateLivraisonProd = c.dateLivraisonProd;
+  return { c, dos };
+}
+
+function _tjPousser(ids){
+  if (!APPS_SCRIPT_URL) return Promise.resolve(true);
+  const envois = ids.map(id => {
+    const c = commandes.find(x => String(x.id) === String(id));
+    if (!c) return Promise.resolve(true);
+    return apiCall({ action:'updateCommande', id: c.id,
+                     dateLivraisonProd: c.dateLivraisonProd || '',
+                     rangProd: Number(c.rangProd) || 0 })
+      .then(r => !!(r && r.ok))
+      .catch(() => false);
+  });
+  return Promise.all(envois).then(res => res.every(Boolean));
+}
+
+// Placer les commandes cochées sur une journée : elles prennent la suite de ce
+// qui s'y trouve déjà, dans l'ordre où elles étaient affichées (le plus urgent
+// pour le client d'abord) — le responsable réordonne ensuite à la main.
+function tjPlacerSelection(){
+  const iso = document.getElementById('tjBulkDate')?.value || '';
+  if (!_estDateIso(iso)) { showToast('Choisissez une journée', 'error'); return; }
+  const ids = [..._tjSel];
+  if (!ids.length) return;
+  const dejaLa = _tjCommandes().filter(r => r.prod === iso);
+  let rang = dejaLa.reduce((m, r) => Math.max(m, r.rang || 0), 0);
+  // On respecte l'ordre affiché à gauche, pas l'ordre de cochage.
+  const ordre = _tjCommandes().filter(r => ids.includes(String(r.id)))
+    .sort((a, b) => {
+      const da = a.client_d ? (_daysUntil(a.client_d) ?? 9999) : 9999;
+      const db = b.client_d ? (_daysUntil(b.client_d) ?? 9999) : 9999;
+      return da - db;
+    });
+  ordre.forEach(r => { _tjEcrire(r.id, iso, ++rang); });
+  _tjSel.clear();
+  _tjJour = iso;
+  saveData();
+  renderTravauxJour();
+  // showToast écrit du texte brut : pas d'entités HTML ici, elles s'afficheraient telles quelles.
+  showToast(ordre.length + (ordre.length > 1 ? ' commandes placées' : ' commande placée') + ' le ' + (_dispDate(iso) || iso));
+  _tjPousser(ordre.map(r => r.id)).then(ok => { if (!ok) showToast('Enregistrement serveur incomplet — réessayez', 'error'); });
+}
+
+function tjRetirer(id){
+  const r = _tjEcrire(id, '', 0);
+  if (!r) return;
+  saveData();
+  renderTravauxJour();
+  showToast('Retiré de la journée — la commande repart dans « À placer »');
+  _tjPousser([id]);
+}
+
+// Monter / descendre : on échange les rangs des deux voisins. Après l'échange on
+// renumérote la journée de 1 à N, sinon les trous laissés par les retraits
+// finiraient par rendre l'ordre illisible dans la feuille.
+function _tjPermuter(id, sens){
+  const jour = _tjJourCourant();
+  const liste = _tjCommandes().filter(r => r.prod === jour)
+    .sort((a, b) => (a.rang || 9999) - (b.rang || 9999) || a.ref.localeCompare(b.ref, 'fr'));
+  const i = liste.findIndex(r => String(r.id) === String(id));
+  const j = i + sens;
+  if (i < 0 || j < 0 || j >= liste.length) return;
+  const tmp = liste[i]; liste[i] = liste[j]; liste[j] = tmp;
+  liste.forEach((r, k) => _tjEcrire(r.id, jour, k + 1));
+  saveData();
+  renderTravauxJour();
+  _tjPousser(liste.map(r => r.id));
+}
+function tjMonter(id){ _tjPermuter(id, -1); }
+function tjDescendre(id){ _tjPermuter(id, 1); }
+
+// Feuille de la journée : l'ordre de passage, à afficher à l'atelier. Elle ne
+// porte AUCUNE date d'horizon — ni production, ni client : c'est précisément ce
+// qu'on a retiré des écrans, le papier ne doit pas le rapporter.
+function tjImprimerJour(){
+  const jour = _tjJourCourant();
+  const liste = _tjCommandes().filter(r => r.prod === jour)
+    .sort((a, b) => (a.rang || 9999) - (b.rang || 9999) || a.ref.localeCompare(b.ref, 'fr'));
+  if (!liste.length) { showToast('Aucun travail prévu ce jour', 'error'); return; }
+  const lignes = liste.map((r, i) => `<tr>
+      <td class="c b">${i + 1}</td>
+      <td class="b">${_tjEsc(r.ref)}${r.urgent ? ' <span class="u">URGENT</span>' : ''}</td>
+      <td>${_tjEsc(r.client)}</td>
+      <td>${_tjEsc(r.produit)}</td>
+      <td class="c">${r.qty || ''}</td>
+      <td class="box"></td>
+    </tr>`).join('');
+  const html = `<style>
+      body{font-family:'DM Sans',Arial,sans-serif;color:#1c1917;margin:18px}
+      h1{font-size:17pt;margin:0 0 2px}
+      .sub{font-size:10pt;color:#78716c;margin:0 0 14px}
+      table{width:100%;border-collapse:collapse;font-size:10pt}
+      th{background:#1a4a3a;color:#fff;text-align:left;padding:6px 8px;font-size:8.5pt;text-transform:uppercase;letter-spacing:.05em}
+      td{border:1px solid #d6d3d1;padding:6px 8px}
+      .c{text-align:center}.b{font-weight:700}
+      .u{background:#fee2e2;color:#dc2626;font-size:7.5pt;font-weight:800;padding:1px 5px;border-radius:5px}
+      .box{width:70px}
+      .foot{margin-top:12px;font-size:8.5pt;color:#78716c}
+    </style>
+    <h1>Travaux du jour — ${_tjEsc(_tjJourLabel(jour))}</h1>
+    <p class="sub">${_tjNTravaux(liste.length)}, dans l'ordre de passage</p>
+    <table><thead><tr><th style="width:36px">N°</th><th style="width:15%">Réf.</th><th style="width:24%">Client</th><th>Article</th><th style="width:48px">Qté</th><th style="width:70px">Fait</th></tr></thead>
+    <tbody>${lignes}</tbody></table>
+    <p class="foot">Ordre posé dans « Travaux du jour ». Toute modification passe par le responsable de production.</p>`;
+  if (typeof _pcfOpenReportWindow === 'function') _pcfOpenReportWindow(html, 'Travaux du jour — ' + jour);
+  else { const w = window.open('', '_blank'); if (w) { w.document.write(html); w.document.close(); w.print(); } }
 }
