@@ -44,6 +44,23 @@ avant de publier une correction, et avant toute écriture dans le classeur.
 - **Dire quand une mesure ne tranche pas.** Une commande remontée juste avant un
   déploiement ne teste pas le code déployé : ne pas la compter comme preuve.
 
+- **Un détecteur global de chaînes produit des faux positifs : vérifier le CHAMP
+  avant d'annoncer une fuite.** (2026-12-16) En vérifiant que la PAO ne voit plus
+  les délais, j'ai cherché les dates interdites dans le texte de chaque écran. Le
+  Rapport Production en a fait remonter trois — en réalité des horodatages
+  « Terminé le 12/12/2026 14:38 » qui coïncidaient avec le délai d'une autre
+  commande. Les 130 dates du rapport portent une heure : aucune n'est un délai.
+  Le test qui tranche n'est pas « cette date apparaît-elle ? » mais « dans quelle
+  colonne ? ». J'ai failli annoncer un défaut inexistant.
+- **Un écran rendu vide ne prouve rien, même quand il affiche ce qu'on espère.**
+  Production à 392 caractères et Attribution à « Aucun dossier » ont donné un
+  premier « propre » qui ne valait rien. L'Attribution était vide pour une raison
+  légitime : `_attribVisibleDossiers` cloisonne un opérateur à ses propres
+  dossiers, et mon faux opérateur n'en avait aucun. Garde-fou : refuser de
+  conclure sous un seuil de contenu, et vérifier le nombre de lignes rendues.
+  Même piège que le « 0 sur 0 » : `_sviRow(d)` sans son index levait pour les 457
+  dossiers et renvoyait 0 fuite sur 0 ligne.
+
 ## HARNAIS — l'assertion est fausse avant le code
 
 - **Quand un harnais échoue, se demander D'ABORD si l'assertion est fausse.**
