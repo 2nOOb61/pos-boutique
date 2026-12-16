@@ -3020,11 +3020,18 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
             <span class="cal-cal-title">Production planifiée</span>
             <span class="cal-cal-sub">Dates de production planifiées</span>
           </div>
+          <!-- Imprime ou télécharge la production seule : la grille du mois
+               affiché ET les commandes en cours sans date de production. -->
           <div class="cal-cal-acts">
             <button type="button" class="cal-cal-print" onclick="exportCalendrierCsv('prod')"
                     title="Télécharger la production planifiée du mois en tableur (CSV — Excel ou Google Sheets)">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               Excel
+            </button>
+            <button type="button" class="cal-cal-print" onclick="printCalendrierGrille('prod')"
+                    title="Imprimer la production : grille du mois + commandes sans date de production">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+              Imprimer
             </button>
           </div>
         </div>
@@ -3036,11 +3043,18 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
             <span class="cal-cal-title">Livraison / retrait client</span>
             <span class="cal-cal-sub">Dates de livraison / retrait client</span>
           </div>
+          <!-- Imprime ou télécharge les échéances client seules : la grille du
+               mois affiché ET les commandes sans date de livraison / retrait. -->
           <div class="cal-cal-acts">
             <button type="button" class="cal-cal-print" onclick="exportCalendrierCsv('client')"
                     title="Télécharger les échéances client du mois en tableur (CSV — Excel ou Google Sheets)">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               Excel
+            </button>
+            <button type="button" class="cal-cal-print" onclick="printCalendrierGrille('client')"
+                    title="Imprimer les échéances client : grille du mois + commandes sans date de livraison / retrait">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+              Imprimer
             </button>
           </div>
         </div>

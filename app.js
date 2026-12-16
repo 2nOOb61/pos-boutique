@@ -21828,54 +21828,185 @@ function printCalendrierPao(section){
   w.document.close();
 }
 
+// ════════════════════════════════════════════════════════════════════════
+// CALENDRIER — IMPRESSION D'UNE SEULE GRILLE (production / échéance client)
+// ════════════════════════════════════════════════════════════════════════
+// Même structure que l'impression de la PAO : la grille du mois affiché puis,
+// en dessous, la liste des commandes qu'AUCUNE case ne porte faute de date,
+// avec une colonne laissée vide pour y écrire celle qu'on retient. On imprime
+// grille par grille parce qu'elles ne se travaillent pas ensemble : l'atelier
+// emporte la production, le comptoir les échéances client.
+const _CAL_GRID_PRINT = {
+  prod: {
+    titre:'Production planifiée', grille:'Grille de production',
+    nd:'Commandes sans date de production', fill:'Date de production à fixer',
+    manque:'date de production', autre:'Échéance client', autreKey:'dateClient',
+    file:'production'
+  },
+  client: {
+    titre:'Livraison / retrait client', grille:'Grille des échéances client',
+    nd:'Commandes sans date de livraison / retrait', fill:'Date de livraison à fixer',
+    manque:'date de livraison / retrait', autre:'Production prévue', autreKey:'dateProd',
+    file:'livraisons'
+  }
+};
+
+// Tableau mensuel d'une grille de livraisons. Sorti de printCalendrier pour que
+// l'impression d'une grille seule et celle du mois entier posent exactement les
+// mêmes cases — deux feuilles qui divergeraient ne vaudraient rien en réunion.
+function _calGridPrintTable(byDay, year, month, todayIso){
+  const first = new Date(year, month, 1);
+  const startDow = (first.getDay()+6)%7;
+  const dim = new Date(year, month+1, 0).getDate();
+  const totalCells = Math.ceil((startDow+dim)/7)*7;
+  let day = 1 - startDow;
+  let rows = '';
+  for(let w=0; w<totalCells/7; w++){
+    let tds='';
+    for(let dd=0; dd<7; dd++, day++){
+      if(day<1||day>dim){ tds += '<td class="out"></td>'; continue; }
+      const iso = `${year}-${String(month+1).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
+      const evs = byDay[iso] || [];
+      const items = evs.map(e=>{
+        // « Livrée » ne vient plus seulement du statut commercial : une course
+        // close par le coursier compte aussi, sinon la case reste rouge pour
+        // une commande qui est chez le client depuis deux jours.
+        const done = _calLivPrintDone(e.kind, e.id, e.status);
+        const late = !done && iso < todayIso;
+        const art = (e.items||[]).map(i=>`${i.name} ×${i.qty||1}`).join(', ');
+        const liv = _calLivPrintLine(e.kind, e.id, e.status);
+        return `<div class="ev ${late?'late':''}${done?' done':''}"><b>${escapeHtml(e.client)}</b>${art?'<br>'+escapeHtml(art):''}${liv}</div>`;
+      }).join('');
+      tds += `<td class="${iso===todayIso?'today':''}"><div class="dn">${day}</div>${items}</td>`;
+    }
+    rows += '<tr>'+tds+'</tr>';
+  }
+  return `<table><thead><tr>${_CAL_DOWS.map(d=>`<th>${d}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+// Commandes actives dont la date de l'axe manque : elles n'ont aucune case dans
+// la grille du mois, et ce sont justement celles qu'il reste à planifier.
+// Deux exclusions, pour que la liste reste une liste de travail :
+//   • une commande déjà livrée / retirée n'a plus de date à poser ;
+//   • côté production, les réservations — le modèle ne leur donne PAS de date de
+//     production (`dateProd` est toujours vide côté réservation, cf.
+//     _collectDeliveries) : toutes les réservations ouvertes rempliraient la
+//     feuille sans qu'il y ait rien à y dater.
+// Les filtres de la barre sticky s'appliquent comme sur la grille.
+function _calNoDateEvents(kind){
+  const k = kind === 'client' ? 'client' : 'prod';
+  const dossById = {};
+  (Array.isArray(dossiers) ? dossiers : []).forEach(d => { if (d && d.id) dossById[d.id] = d; });
+  return _collectDeliveries().filter(x => {
+    if (x.status === 'cancelled') return false;
+    if (k === 'prod' && x.kind === 'reservation') return false;
+    if (k === 'prod' ? x.dateProd : x.dateClient) return false;
+    return !_delivLivree(x);
+  }).map(x => {
+    const dos = x.dossierId ? dossById[x.dossierId] : null;
+    return Object.assign({}, x, { ymd:'', progression: dos ? (Number(dos.progression)||0) : null });
+  }).filter(e => _calMatchesBase(e) && _calMatchesStatus(e));
+}
+
+// Tableau papier des commandes à dater — même grammaire que celui de la PAO :
+// une ligne par commande, l'autre date du couple production ↔ livraison pour
+// savoir de combien de marge on dispose, et une dernière colonne vide.
+function _calGridPrintNoDateTable(kind, rows){
+  const meta = _CAL_GRID_PRINT[kind === 'client' ? 'client' : 'prod'];
+  if(!rows.length) return `<div class="nd-empty">Aucune commande en cours sans ${meta.manque}.</div>`;
+  const body = rows.map(e => {
+    const art = (e.items||[]).map(i => `${i.name} ×${i.qty||1}`).join(', ');
+    const qty = (e.items||[]).reduce((s,i) => s + (Number(i.qty)||1), 0);
+    const [livre, suivi, quand, coursier] = _calLivCells(e.kind, e.id, e.status);
+    const source = (suivi && suivi !== '—') ? suivi : (livre === 'Oui' ? 'Livrée (finalisée)' : '');
+    const detail = [source, quand, coursier].filter(Boolean).join(' · ');
+    const livCls = livre === 'Oui' ? ' class="liv-ok"' : (detail ? ' class="liv-pending"' : '');
+    const autre  = _dispDate(e[meta.autreKey] || '');
+    return `<tr>
+      <td><b>${escapeHtml(e.ref || '—')}</b></td>
+      <td>${escapeHtml(e.client)}</td>
+      <td>${escapeHtml(art || '—')}</td>
+      <td>${qty || '—'}</td>
+      <td>${escapeHtml((e.poles||[]).map(_poleLabel).join(', ') || '—')}</td>
+      <td${autre ? '' : ' class="na"'}>${escapeHtml(autre || 'Non planifiée')}</td>
+      <td>${escapeHtml(e.commercial || '—')}</td>
+      <td${livCls}>${escapeHtml(livre)}</td>
+      <td>${escapeHtml(detail || '—')}</td>
+      <td class="fill"></td></tr>`;
+  }).join('');
+  return `<table class="nd"><thead><tr>
+    <th style="width:84px">Référence</th><th>Client</th><th>Articles</th>
+    <th style="width:34px">Qté</th><th>Pôles atelier</th>
+    <th style="width:88px">${escapeHtml(meta.autre)}</th><th>Responsable</th>
+    <th style="width:42px">Livré</th><th style="width:140px">Livraison</th>
+    <th style="width:78px">${escapeHtml(meta.fill)}</th></tr></thead><tbody>${body}</tbody></table>`;
+}
+
+// Impression d'une seule grille. `section` restreint la sortie comme pour la
+// PAO : 'grid' la grille du mois seule, 'nodate' la liste à dater seule.
+function printCalendrierGrille(kind, section){
+  const k = kind === 'client' ? 'client' : 'prod';
+  const sec = section || 'all';
+  const meta = _CAL_GRID_PRINT[k];
+  const shop = (typeof shopConfig !== 'undefined' && shopConfig && shopConfig.name) || 'FOREVER MG';
+  const monthLbl = _CAL_MONTHS[_calRef.getMonth()]+' '+_calRef.getFullYear();
+  const year = _calRef.getFullYear(), month = _calRef.getMonth();
+  const todayIso = _calTodayIso();
+  if(typeof _syncDossierDates === 'function') _syncDossierDates();
+  const byDay  = _calByDay(k);
+  const noDate = sec === 'grid' ? [] : _calNoDateEvents(k);
+  let planned = 0, retard = 0;
+  Object.keys(byDay).forEach(iso => byDay[iso].forEach(e => {
+    planned++;
+    if(iso < todayIso && !_calLivPrintDone(e.kind, e.id, e.status)) retard++;
+  }));
+  const w = window.open('', '_blank', 'width=1200,height=900');
+  if(!w){ alert("Impression bloquée : autorisez les fenêtres pop-up pour ce site, puis réessayez."); return; }
+  const stamp = new Date().toLocaleDateString('fr-FR')+' '+new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});
+  const titre = sec === 'nodate' ? meta.nd : meta.titre;
+  const sub = (sec === 'nodate'
+      ? `${noDate.length} commande${noDate.length>1?'s':''} en cours sans ${meta.manque}`
+      : `${planned} échéance${planned>1?'s':''} planifiée${planned>1?'s':''} sur le mois · ${retard} en retard · ${noDate.length} sans ${meta.manque}`)
+    + _calPrintFiltersLabel();
+  w.document.write(`<html><head><meta charset="utf-8"><title>${titre} ${monthLbl}</title><style>${_calPrintCss()}</style></head><body onload="window.print()">
+    <h1>${shop} — ${titre.toUpperCase()}${sec === 'nodate' ? '' : ' — '+monthLbl.toUpperCase()}</h1>
+    <div class="sub">Édité le ${stamp} · ${sub}</div>
+    ${sec === 'nodate' ? '' : `<h2 class="${k}">${meta.grille} — ${monthLbl}</h2>
+    ${_calGridPrintTable(byDay, year, month, todayIso)}`}
+    ${sec === 'grid' ? '' : `<h2 class="${k}">${meta.nd} (${noDate.length})</h2>
+    ${_calGridPrintNoDateTable(k, noDate)}`}
+  </body></html>`);
+  w.document.close();
+}
+
 // Impression A4 paysage des deux calendriers du mois affiché.
 function printCalendrier(){
   const shop = (typeof shopConfig !== 'undefined' && shopConfig && shopConfig.name) || 'FOREVER MG';
   const monthLbl = _CAL_MONTHS[_calRef.getMonth()]+' '+_calRef.getFullYear();
   const year = _calRef.getFullYear(), month = _calRef.getMonth();
   const todayIso = _calTodayIso();
-  function tableFor(kind){
-    const byDay = _calByDay(kind);
-    const first = new Date(year, month, 1);
-    const startDow = (first.getDay()+6)%7;
-    const dim = new Date(year, month+1, 0).getDate();
-    const totalCells = Math.ceil((startDow+dim)/7)*7;
-    let day = 1 - startDow;
-    let rows = '';
-    for(let w=0; w<totalCells/7; w++){
-      let tds='';
-      for(let dd=0; dd<7; dd++, day++){
-        if(day<1||day>dim){ tds += '<td class="out"></td>'; continue; }
-        const iso = `${year}-${String(month+1).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
-        const evs = byDay[iso] || [];
-        const items = evs.map(e=>{
-          // « Livrée » ne vient plus seulement du statut commercial : une course
-          // close par le coursier compte aussi, sinon la case reste rouge pour
-          // une commande qui est chez le client depuis deux jours.
-          const done = _calLivPrintDone(e.kind, e.id, e.status);
-          const late = !done && iso < todayIso;
-          const art = (e.items||[]).map(i=>`${i.name} ×${i.qty||1}`).join(', ');
-          const liv = _calLivPrintLine(e.kind, e.id, e.status);
-          return `<div class="ev ${late?'late':''}${done?' done':''}"><b>${escapeHtml(e.client)}</b>${art?'<br>'+escapeHtml(art):''}${liv}</div>`;
-        }).join('');
-        tds += `<td class="${iso===todayIso?'today':''}"><div class="dn">${day}</div>${items}</td>`;
-      }
-      rows += '<tr>'+tds+'</tr>';
-    }
-    return `<table><thead><tr>${_CAL_DOWS.map(d=>`<th>${d}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>`;
-  }
+  if(typeof _syncDossierDates === 'function') _syncDossierDates();
+  const tableFor = (kind) => _calGridPrintTable(_calByDay(kind), year, month, todayIso);
+  // Les commandes à dater suivent leur grille, comme la PAO emporte déjà ses
+  // travaux sans date de BAT : une feuille de planning qui ne montre que les
+  // dates posées cache précisément ce qu'il reste à décider.
+  const ndProd = _calNoDateEvents('prod'), ndClient = _calNoDateEvents('client');
   const pao = _calPaoOn ? _calPaoByDay() : null;
   const w = window.open('', '_blank', 'width=1200,height=900');
   if(!w){ alert("Impression bloquée : autorisez les fenêtres pop-up pour ce site, puis réessayez."); return; }
   const stamp = new Date().toLocaleDateString('fr-FR')+' '+new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});
   w.document.write(`<html><head><meta charset="utf-8"><title>Calendrier ${monthLbl}</title><style>${_calPrintCss()}</style></head><body onload="window.print()">
     <h1>${shop} — CALENDRIER ${monthLbl.toUpperCase()}</h1>
-    <div class="sub">Édité le ${stamp}</div>
-    <h2 class="prod">🏭 Production — dates planifiées</h2>
+    <div class="sub">Édité le ${stamp}${_calPrintFiltersLabel()}</div>
+    <h2 class="prod">Production planifiée — dates de production</h2>
     ${tableFor('prod')}
+    <h2 class="prod">${_CAL_GRID_PRINT.prod.nd} (${ndProd.length})</h2>
+    ${_calGridPrintNoDateTable('prod', ndProd)}
     <div class="cal2"></div>
-    <h2 class="client">📦 Échéances client — livraison / retrait</h2>
+    <h2 class="client">Livraison / retrait client — échéances client</h2>
     ${tableFor('client')}
+    <h2 class="client">${_CAL_GRID_PRINT.client.nd} (${ndClient.length})</h2>
+    ${_calGridPrintNoDateTable('client', ndClient)}
     ${pao ? `<div class="cal2"></div>
     <h2 class="pao">PAO / Conception — dates de BAT</h2>
     ${_calPaoPrintTable(pao.byDay, year, month, todayIso)}
