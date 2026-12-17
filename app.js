@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '265 · 2026-12-16';
+const APP_VERSION = '266 · 2026-12-17';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -862,7 +862,11 @@ function showPage(id, btn, bnavBtn) {
   if (id==='travaux-jour') { renderTravauxJour();
     if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadDossiers()]).then(() => renderTravauxJour()).catch(()=>{}); }
   if (id==='machines')     { _enterMachinesPage(); }
-  if (id==='calendrier')   { _ensureDossierLinks(); renderCalendrier(); if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadReservationsFromScript()]).then(() => { _ensureDossierLinks(); renderCalendrier(); }).catch(()=>{}); }
+  // `loadLivEtatsFromScript` : les deux grilles disent « livré / en retard »
+  // d'après l'état terrain autant que d'après le statut commercial (cf.
+  // _delivLivree) — sans cette lecture, une course pointée livrée par un autre
+  // poste restait affichée en retard jusqu'à la reconnexion.
+  if (id==='calendrier')   { _ensureDossierLinks(); renderCalendrier(); if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadReservationsFromScript(), loadLivEtatsFromScript()]).then(() => { _ensureDossierLinks(); renderCalendrier(); }).catch(()=>{}); }
   if (id==='suivi-bat')    { renderSuiviBat(); if (APPS_SCRIPT_URL) Promise.all([loadBatsFromScript(), loadDossiers(), loadCommandesFromScript()]).then(() => renderSuiviBat()).catch(()=>{}); }
   if (id==='finitions')    { renderFinitionsPage(); if (APPS_SCRIPT_URL) Promise.all([loadDossiers(), _loadTachesQuietly(), _loadFinitionsFromScript()]).then(() => renderFinitionsPage()).catch(()=>{}); }
   if (id==='tableau')      { renderKanbanPage(); if (APPS_SCRIPT_URL) Promise.all([loadDossiers(), _loadTachesQuietly()]).then(() => renderKanbanPage()).catch(()=>{}); }
@@ -876,7 +880,10 @@ function showPage(id, btn, bnavBtn) {
   if (id==='patron')       { renderControlFinance(); renderPatronEncaissements(); renderPatronDashboard(); _autoRefreshPatron(); loadEncaissementsFromScript().then(renderPatronEncaissements).catch(()=>{}); }
   if (id==='journal')      { loadJournal(); }
   if (id==='commandes')    { _ensureDossierLinks(); renderCommandes(); _lastCmdRefresh = 0; _autoRefreshCommandes(); _loadTachesQuietly().then(renderCommandes); }
-  if (id==='livraisons')   { renderLivraisons(); if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadReservationsFromScript()]).then(() => { updateDeliveryBadge(); renderLivraisons(); }).catch(()=>{}); }
+  // Même lecture ici : c'est l'écran où le pointage du coursier se lit et se
+  // pose. Il partait pourtant sur l'état chargé à la connexion — deux postes
+  // ouverts sur la même tournée ne voyaient pas les mêmes courses faites.
+  if (id==='livraisons')   { renderLivraisons(); if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadReservationsFromScript(), loadLivEtatsFromScript()]).then(() => { updateDeliveryBadge(); renderLivraisons(); }).catch(()=>{}); }
   if (id==='finances')     { _ensureDossierLinks(); renderFinances(); if (APPS_SCRIPT_URL) loadCommandesFromScript().then(() => { _ensureDossierLinks(); renderFinances(); }).catch(()=>{}); }
   if (id==='perf')         { _ensureDossierLinks(); renderPerf(); if (APPS_SCRIPT_URL) _loadTachesQuietly().then(() => { _ensureDossierLinks(); renderPerf(); }).catch(()=>{}); }
   if (id==='depenses')     { renderDepenses(); if (APPS_SCRIPT_URL) Promise.all([loadDepensesFromScript(), loadDossiers()]).then(() => renderDepenses()).catch(()=>renderDepenses()); }
@@ -19231,12 +19238,14 @@ async function _autoRefreshActivePage() {
   const now = Date.now();
   if (now - _lastLiveRefresh < 20000) return;
   _lastLiveRefresh = now;
-  // Calendrier : recharge commandes + réservations (source des événements) puis
-  // re-rend. renderCalendrier ne remplace que les grilles (#calMonthProd/#calMonthClient)
-  // → le mois affiché (_calRef), les filtres, les jours dépliés et le drawer sont préservés.
+  // Calendrier : recharge commandes + réservations (source des événements) ET
+  // l'état terrain des livraisons (ce qui ferme une case sans passer par la
+  // caisse) puis re-rend. renderCalendrier ne remplace que les grilles
+  // (#calMonthProd/#calMonthClient) → le mois affiché (_calRef), les filtres,
+  // les jours dépliés et le drawer sont préservés.
   if (onCal) {
     try {
-      await Promise.all([loadCommandesFromScript(), loadReservationsFromScript()]);
+      await Promise.all([loadCommandesFromScript(), loadReservationsFromScript(), loadLivEtatsFromScript()]);
       _ensureDossierLinks();
       renderCalendrier();
     } catch(e) { /* silencieux — on garde les données locales */ }
@@ -20310,17 +20319,51 @@ async function loadLivJournalFromScript(){
 function _livSaveLocal(){ try { localStorage.setItem('pos-liv-etats', JSON.stringify(livEtats)); } catch(e) {} }
 function _livLoadLocal(){ try { const r = localStorage.getItem('pos-liv-etats'); if (r) livEtats = JSON.parse(r) || {}; } catch(e) { livEtats = {}; } }
 
-async function loadLivEtatsFromScript(){
+// L'ÉTAT TERRAIN SE RECHARGE, LUI AUSSI.
+// Cette lecture ne partait qu'à la connexion. Or une course pointée « Livrée »
+// sans encaissement ne change RIEN à la commande (le statut commercial reste
+// `pending` — c'est une créance, cf. _delivLivree) : elle n'existe que dans
+// cette feuille. Un poste resté connecté continuait donc d'afficher en retard,
+// dans le Calendrier comme dans ses KPI, une livraison qu'un autre poste avait
+// pointée. Elle est maintenant relue à l'entrée du Calendrier et des Livraisons
+// et dans la boucle de 20 s, comme les commandes.
+//
+// Garde de 15 s + dédoublonnage des appels concurrents : sans elles, un
+// aller-retour entre les deux écrans relirait la feuille à chaque clic — c'est
+// ce qui nourrit les refus « Invocations simultanées trop nombreuses » du script.
+let _livEtatsLoadedAt = 0;
+let _livEtatsInflight = null;
+
+async function loadLivEtatsFromScript(opts){
   if (!APPS_SCRIPT_URL) return;
-  try {
-    const r = await apiCall({ action:'getLivraisonsEtats' });
-    if (r && r.ok && Array.isArray(r.etats)) {
-      const m = {};
-      r.etats.forEach(e => { if (e && e.kind && e.id) m[_livKey(e.kind, e.id)] = e; });
-      livEtats = m;
-      _livSaveLocal();
-    }
-  } catch(e) { /* silencieux : on garde le cache local */ }
+  const force = !!(opts && opts.force);
+  if (_livEtatsInflight) return _livEtatsInflight;
+  if (!force && _livEtatsLoadedAt && Date.now() - _livEtatsLoadedAt < 15000) return;
+  _livEtatsInflight = (async () => {
+    try {
+      const r = await apiCall({ action:'getLivraisonsEtats' });
+      if (r && r.ok && Array.isArray(r.etats)) {
+        const m = {};
+        r.etats.forEach(e => { if (e && e.kind && e.id) m[_livKey(e.kind, e.id)] = e; });
+        // Les pointages encore EN FILE (réseau coupé au moment du geste) ne sont
+        // pas dans la feuille : la réponse du serveur les effacerait de l'écran,
+        // et la course repasserait « non livrée » sous les yeux de l'opérateur
+        // qui vient de la pointer. On réapplique donc la file par-dessus —
+        // `_flushLivQueue` la videra, et la lecture suivante dira la même chose.
+        _livQueueRead().forEach(e => {
+          if (!e || !e.kind || !e.id) return;
+          const k = _livKey(e.kind, e.id);
+          if (!e.statut) delete m[k];                       // départ annulé en attente d'envoi
+          else m[k] = Object.assign({}, m[k] || {}, e, { cle:k, kind:String(e.kind), id:String(e.id) });
+        });
+        livEtats = m;
+        _livSaveLocal();
+        _livEtatsLoadedAt = Date.now();
+      }
+    } catch(e) { /* silencieux : on garde le cache local */ }
+  })();
+  try { return await _livEtatsInflight; }
+  finally { _livEtatsInflight = null; }
 }
 
 // File hors ligne : le changement est appliqué tout de suite à l'écran, et
