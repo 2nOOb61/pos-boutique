@@ -138,6 +138,25 @@ avant de publier une correction, et avant toute écriture dans le classeur.
   A20 fait répondre `#REF!` à un tableau qui déborde sur 362 lignes. Nettoyer la
   zone avant de conclure que la formule est fausse.
 
+## DATER LA PANNE DANS LES DONNÉES AVANT D'OUVRIR LE CODE (2026-12-18)
+
+- **Une panne signalée par le terrain se date d'abord par un comptage.** « Les
+  opérateurs ne peuvent plus ajouter de fichiers au Suivi BAT » : compter, jour
+  par jour, les épreuves créées SANS fichier (`getBats` versé dans un fichier,
+  lu en Node — jamais la feuille colonne par colonne dans le contexte) a donné
+  0 à 2 par jour jusqu'au 15/12 13h27 UTC, puis 22 sur 23. La bascule tombait à
+  l'heure près sur une mise en ligne. Deux heures de lecture de code économisées,
+  et surtout : la cause soupçonnée (droits de rôle, bouton manquant) était fausse.
+- **Interroger le serveur de production avec une sonde sans effet** avant d'en
+  accuser un : un `uploadFile` au type MIME bidon prouve que la route, le jeton et
+  le quota vont bien, sans rien écrire. Ensuite seulement, un vrai envoi.
+- **Un `ok:false` n'est pas la preuve que rien n'est arrivé.** Le serveur répondait
+  « Accès refusé : DriveApp. » alors que le fichier était bel et bien sur Drive,
+  dans le bon sous-dossier : c'est le partage du lien qui était refusé, après la
+  création. Chercher l'effet (le fichier existe-t-il ?) et pas seulement la
+  réponse — ici par le connecteur Drive, `parentId = <sous-dossier>`, qui a montré
+  en prime trois exemplaires du même visuel et donc la reprise en boucle.
+
 ## VÉRIFICATION D'UN DÉPLOIEMENT
 
 - **Un marqueur que l'ANCIENNE version ne peut pas produire**, jamais la simple
