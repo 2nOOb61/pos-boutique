@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '266 · 2026-12-17';
+const APP_VERSION = '267 · 2026-12-18';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -17006,10 +17006,18 @@ async function _uploadBatFiles(batId){
                                   dossierId:b.dossierId, kind:_batKind(b), numeroDossier:b.numeroDossier || '',
                                   client:(dossiers.find(x => x.id === b.dossierId) || {}).client || '', user:_myOpLabel() });
         if (r && r.ok) { done.push({ name:f.name, viewUrl:r.viewUrl || '', dlUrl:r.dlUrl || '', type:f.type || '' }); ok = true; }
-        // Le serveur a REPONDU et a refusé (type interdit, trop lourd…) : réessayer
-        // est inutile. Avant, ce fichier restait « en attente » indéfiniment et
-        // n'était donc jamais visible sur les autres postes, sans aucun message.
-        else if (r && r.ok === false) refus = r.error || 'fichier refusé par le serveur';
+        // Le serveur a REPONDU et a refusé. Un refus n'est DÉFINITIF que s'il porte
+        // sur le CONTENU (type interdit, trop lourd) : là, réessayer ne sert à rien.
+        // Toute autre erreur est un incident du serveur, pas un verdict sur le
+        // fichier — et la traiter comme un refus le jetait pour de bon. C'est ce qui
+        // est arrivé du 15 au 17 décembre 2026 : Drive répondait « Accès refusé :
+        // DriveApp. » (le fichier était pourtant monté), le POS effaçait le base64,
+        // et 24 épreuves sont restées sans aucun lien. En cas de doute, on GARDE.
+        else if (r && r.ok === false) {
+          const msg = String(r.error || 'fichier refusé par le serveur');
+          if (/Type non autoris|trop volumineux|trop lourd/i.test(msg)) refus = msg;
+          else why = msg;
+        }
         else why = 'serveur injoignable'; // apiCall a renvoyé null = fetch en échec
       } catch(e){ ok = false; why = e.message || 'réseau indisponible'; }
       if (refus) { refused.push(`« ${f.name} » : ${refus}`); continue; }
@@ -17021,24 +17029,32 @@ async function _uploadBatFiles(batId){
         stillPending.push(f); // échec réseau → on garde le base64 pour reprise
       }
     }
+    // ATTENTION : pendant les secondes qu'a duré la montée, la réponse du serveur
+    // à `addBat` a pu arriver — et `_batAdoptServer` REMPLACE l'objet du round dans
+    // `bats` par celui du serveur. L'objet `b` capté avant la boucle n'est alors
+    // plus celui du tableau : écrire dessus ne sauvegarde rien, et la copie adoptée
+    // garde une liste de fichiers en attente périmée, que le rejeu remonte encore.
+    // C'est l'origine des trois exemplaires du même visuel sur Drive le 17/12/2026.
+    // On relit donc le round AVANT d'écrire quoi que ce soit.
+    const cur = bats.find(x => String(x.id) === String(batId)) || b;
     if (refused.length) {
-      b.pendingFiles = stillPending;
-      saveData(); _refreshBatUi(b.dossierId);
+      cur.pendingFiles = stillPending;
+      saveData(); _refreshBatUi(cur.dossierId);
       showToast('Pièce(s) jointe(s) refusée(s) — ' + refused.join(' · '), 'error');
     }
     if (stillPending.length) {
-      b.pendingFiles = stillPending;
-      saveData(); _refreshBatUi(b.dossierId);
+      cur.pendingFiles = stillPending;
+      saveData(); _refreshBatUi(cur.dossierId);
       _scheduleBatFilesRetry(8000); // relance rapprochée, sans attendre le polling 30 s
     }
     if (!done.length) return; // rien n'a pu monter → on retentera au prochain cycle
-    b.files = _batMergeFiles(b.files, done);
-    b.pendingFiles = stillPending;
+    cur.files = _batMergeFiles(cur.files, done);
+    cur.pendingFiles = stillPending;
     // mono-compat : renseigner le 1ᵉʳ fichier si encore vide
-    if (!b.fileUrl && b.files[0]) { b.fileName = b.files[0].name; b.fileUrl = b.files[0].viewUrl; b.fileDlUrl = b.files[0].dlUrl; b.fileType = b.files[0].type; }
+    if (!cur.fileUrl && cur.files[0]) { cur.fileName = cur.files[0].name; cur.fileUrl = cur.files[0].viewUrl; cur.fileDlUrl = cur.files[0].dlUrl; cur.fileType = cur.files[0].type; }
     saveData();
-    syncBatToScript(b); // persiste les metadata Drive (sans les base64) → visible par tous les postes
-    _refreshBatUi(b.dossierId);
+    syncBatToScript(cur); // persiste les metadata Drive (sans les base64) → visible par tous les postes
+    _refreshBatUi(cur.dossierId);
     if (document.getElementById('page-suivi-bat')?.classList.contains('active')) { try { renderSuiviBat(); } catch(e){} }
     showToast(stillPending.length
       ? `${done.length} fichier(s) envoyé(s) — ${stillPending.length} en attente`

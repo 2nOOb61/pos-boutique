@@ -19,7 +19,7 @@ const SHEET_ID = '1Lsf_OhhuKYlSE3S_OpJwzUEy78LBdFDj_1dmYuT70eo'; // ← votre ID
 //
 // La partie après le point médian décrit le dernier changement : elle sert à
 // l'humain qui lit la réponse, le numéro seul sert à la comparaison.
-const SERVER_VERSION = '11 · 2026-12-16 · colonne Rang_Prod : ordre de passage dans la journée de production';
+const SERVER_VERSION = "12 · 2026-12-18 · l'épreuve est créée là où le partage marche, puis rangée chez le client";
 
 // Feuilles existantes POS
 const SHEET_PRODUCTS     = 'Produits';
@@ -5769,28 +5769,62 @@ function handleUploadFile(data) {
 
     const blob   = Utilities.newBlob(bytes, mimeType, fileName);
 
-    // Destination : l'arborescence du client quand l'appelant dit de quel dossier
-    // et de quelle etape il s'agit (POS_Clients/<CLIENT>/<N° commande>/<étape>),
-    // sinon le dossier à plat historique. Un échec de l'arborescence NE DOIT PAS
-    // faire perdre le fichier : on se rabat sur POS_PiecesJointes et on le signale.
-    let folder = null, folderUrl = '', warn = '';
+    // ── DESTINATION — créer là où le partage marche, PUIS ranger ──────────────
+    // Créer le fichier directement dans l'arborescence du client était un piège :
+    // le fichier arrivait bien, mais `setSharing(ANYONE_WITH_LINK)` y est REFUSÉ
+    // par Drive (« Accès refusé : DriveApp. »), alors qu'il passe dans
+    // POS_PiecesJointes — ce dossier-là est partagé par lien, l'enfant hérite.
+    // L'exception remontait au catch général : le serveur répondait ok:false bien
+    // que le fichier soit sur Drive, et le POS, qui lit un ok:false comme un refus
+    // définitif, jetait la pièce jointe. 24 épreuves du 15 au 17 décembre 2026 ont
+    // ainsi leur fichier sur Drive et aucun lien dans la feuille.
+    // On crée donc à plat (le partage y fonctionne), on partage, puis on DÉPLACE
+    // dans POS_Clients/<CLIENT>/<N° commande>/<étape> : le déplacement garde
+    // l'identifiant, le lien ET la permission — c'est déjà ce que fait
+    // handleRangerFichiersBat pour les ~800 fichiers historiques.
+    // Un échec du rangement ne coûte donc plus rien : le fichier reste à plat,
+    // exactement comme avant le rangement par client, et son lien fonctionne.
+    let folderUrl = '', warn = '', target = null;
     const routeKind = _uploadKind_(data.kind);
     if (data.dossierId && routeKind) {
-      const arbo = _dossierDriveFolders_(String(data.dossierId), data.numeroDossier, data.client, data.user, false);
+      let arbo = _dossierDriveFolders_(String(data.dossierId), data.numeroDossier, data.client, data.user, false);
       if (arbo.ok) {
-        try { folder = DriveApp.getFolderById(arbo.subs[routeKind]); folderUrl = arbo.folderUrl; }
+        try { target = DriveApp.getFolderById(arbo.subs[routeKind]); folderUrl = arbo.folderUrl; }
         catch (e) {
           // Sous-dossier supprime a la main : on reconstruit l'arborescence une fois.
           const redo = _dossierDriveFolders_(String(data.dossierId), data.numeroDossier, data.client, data.user, true);
-          if (redo.ok) { try { folder = DriveApp.getFolderById(redo.subs[routeKind]); folderUrl = redo.folderUrl; } catch (e2) { warn = e2.message; } }
-          else warn = redo.error;
+          if (redo.ok) { try { target = DriveApp.getFolderById(redo.subs[routeKind]); folderUrl = redo.folderUrl; } catch (e2) { warn = 'rangé à plat : ' + e2.message; } }
+          else warn = 'rangé à plat : ' + redo.error;
         }
-      } else warn = arbo.error;
+      } else warn = 'rangé à plat : ' + arbo.error;
     }
-    if (!folder) { folder = _getPOSAttachmentsFolder(); if (data.dossierId && routeKind && !warn) warn = 'rangé à plat'; }
 
-    const file   = folder.createFile(blob);
-    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    // Reprise après coupure : le POS réutilise le MÊME nom de fichier (il est
+    // calculé une fois puis mémorisé). Si ce nom est déjà dans le sous-dossier du
+    // dossier — dont le nom porte le dossierId, donc aucune collision possible
+    // entre deux clients — on rend le fichier existant au lieu d'en créer un
+    // jumeau. Trois exemplaires du même visuel traînent sur Drive à cause de ça.
+    if (target) {
+      const dup = target.getFilesByName(fileName);
+      if (dup.hasNext()) {
+        const old = dup.next();
+        const oldId = old.getId();
+        return { ok:true, fileId:oldId, fileName, folderUrl,
+                 viewUrl:'https://drive.google.com/file/d/' + oldId + '/view',
+                 dlUrl:'https://drive.google.com/uc?id=' + oldId + '&export=download',
+                 warn: warn || 'fichier déjà monté — lien existant réutilisé' };
+      }
+    }
+
+    const file = _getPOSAttachmentsFolder().createFile(blob);
+    // Le partage est un confort (ouvrir le lien sans compte Google), jamais une
+    // raison de perdre le fichier : s'il échoue, on le signale et on continue.
+    try { file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); }
+    catch (e) { warn = warn || ('partage du lien refusé : ' + e.message); }
+    if (target) {
+      try { file.moveTo(target); }
+      catch (e) { warn = warn || ('rangé à plat : ' + e.message); }
+    }
 
     const fileId  = file.getId();
     const viewUrl = 'https://drive.google.com/file/d/' + fileId + '/view';
