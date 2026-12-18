@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '267 · 2026-12-18';
+const APP_VERSION = '268 · 2026-12-18';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -20843,11 +20843,13 @@ function _livSetEtat(kind, id, statut, opts){
   return livEtats[key] || null;
 }
 
-// ── D. PAS DE DÉPART ANONYME, PAS DE RETOUR MUET ───────────
-// Le serveur refuse désormais un départ en livraison sans coursier nommé, et une
-// livraison physique dont on ne déclare pas ce que le coursier a récupéré. On
-// demande donc ces deux informations AU MOMENT DU GESTE, là où l'opérateur les
-// connaît — plutôt que de laisser l'écriture partir et échouer.
+// ── D. PAS DE DÉPART ANONYME ───────────────────────────────
+// Le serveur refuse un départ en livraison sans coursier nommé : on demande donc
+// ce nom AU MOMENT DU GESTE, là où l'opérateur le connaît — plutôt que de laisser
+// l'écriture partir et échouer. Et si l'opérateur renonce, il l'entend (toast).
+// Le RETOUR, lui, ne demande plus rien : pointer « livré » est le constat que le
+// client a reçu son article, pas une opération de caisse (cf. delivMarkRemis).
+// Le reste dû est inscrit sur la course par le serveur et rappelé en tête de page.
 function _livDemandeCoursier(suggestion) {
   const nom = String(window.prompt(
     'Qui emporte ces courses ?\n\nNom du coursier responsable (obligatoire) :',
@@ -20856,16 +20858,12 @@ function _livDemandeCoursier(suggestion) {
   return nom;
 }
 
-// Ce que le coursier rapporte. `null` = l'opérateur a renoncé, on n'écrit rien.
-function _livDemandeRecupere(r, reste) {
-  const saisie = window.prompt(
-    r.client + ' — solde dû ' + fmt(reste) + '.\n\n'
-    + 'Combien le coursier a-t-il récupéré ?\n(0 si rien n\'a été perçu)', String(reste));
-  if (saisie === null) return null;
-  const v = Math.max(0, Number(String(saisie).replace(/[^0-9.]/g, '')) || 0);
-  if (v > reste) { showToast('Montant récupéré supérieur au solde dû', 'error'); return null; }
-  return v;
-}
+// (Supprimé le 18/12/2026) `_livDemandeRecupere()` demandait le montant récupéré
+// par un window.prompt() au moment de pointer une livraison. Deux défauts : il
+// soudait l'encaissement au pointage, et toute réponse nulle — Échap, Annuler, ou
+// un navigateur ayant coupé ses boîtes de dialogue — faisait abandonner l'écriture
+// en silence. L'argent se saisit en caisse (bouton « Encaisser »), seul geste qui
+// crée une vente. Ne pas réintroduire de prompt() dans le chemin de livraison.
 
 // Somme déjà encaissée par commande, en UN seul passage du journal. `_cmdReste()`
 // refiltre `encaissements` pour chaque commande : appelé sur un millier de lignes,
@@ -22561,9 +22559,18 @@ function _delivSortRows(rows) {
 function _delivRetInfo(r) {
   if (r.status === 'completed') return { txt: 'Livrée', col: '#16a34a' };
   if (r.status === 'cancelled') return { txt: 'Annulée', col: '#a8a29e' };
-  // Pointée par le coursier / remise au client, solde pas encore encaissé :
-  // terminée côté livraison, la créance se règle dans le cockpit Commandes.
-  if (r.livStatut === 'LIVREE') return { txt: 'Livrée', col: '#16a34a' };
+  // Pointée par le coursier / remise au client. « Livré » dit que l'article est
+  // bien remis — la livraison n'attend aucun paiement pour être enregistrée — mais
+  // une ligne livrée dont le solde court ne doit JAMAIS s'afficher en vert comme
+  // une affaire close : le reste à encaisser se rappelle de lui-même, ici, dans la
+  // bande de rappel en tête de page, dans le filtre « À encaisser » et au cockpit
+  // Commandes. Sans figure : la colonne des montants, elle, reste réservée aux
+  // rôles qui voient l'argent (cf. showMoney).
+  if (r.livStatut === 'LIVREE') {
+    const dette = _DELIV_MONEY_ROLES.includes(currentUser?.role) ? _delivReste(r) : 0;
+    return dette > 0 ? { txt: 'Livrée · à encaisser', col: '#dc2626' }
+                     : { txt: 'Livrée', col: '#16a34a' };
+  }
   if (r.days == null)           return { txt: 'Sans date', col: '#a8a29e' };
   if (r.days < 0)               return { txt: `+${Math.abs(r.days)}j retard`, col: '#dc2626' };
   if (r.days === 0)             return { txt: "Auj.", col: '#e8834a' };
@@ -22579,6 +22586,7 @@ function renderLivraisons() {
   const cnt = k => all.filter(r => _delivBucketMatch(r, k)).length;
   root.innerHTML = `<div class="pcok">
       ${_delivToolbar(cnt)}
+      ${_delivRappelEncaissements(all)}
       ${_delivAlertCards(all)}
       <div id="delivTrajets"></div>
       <div id="delivAddrRecap"></div>
@@ -22652,25 +22660,33 @@ function delivMarkDepart(coursier, silent){
 function delivMarkLivree(){
   const rows = _delivSelRows();
   if (!rows.length) { showToast("Cochez d'abord les courses livrées", 'error'); return 0; }
+  // ON NE POINTE QUE CE QUI EST SOUS LES YEUX. `_delivSel` survit aux changements
+  // de filtre, de mode, de date et de tri (cf. setDelivFilter) et `_delivSelRows()`
+  // balaie TOUT le jeu de données : une case cochée puis masquée restait armée et
+  // partait avec le lot. Les cases hors écran sont donc laissées cochées — et
+  // annoncées, jamais traitées en douce.
+  const vues = new Set(_delivSortRows(_delivFilterRows(_delivBuildRows()))
+                        .slice(0, _delivLimit).map(_delivSelKey));
+  const horsEcran = rows.filter(r => !vues.has(_delivSelKey(r)));
+  const cibles    = rows.filter(r =>  vues.has(_delivSelKey(r)));
   let n = 0;
-  for (const r of rows) {
+  for (const r of cibles) {
     if (r.livStatut === 'LIVREE') continue;                // déjà livrée
-    // D : sur une livraison physique encore due, on déclare ce que le coursier
-    // a rapporté. Le solde ne peut pas rester une question ouverte.
-    const reste = _delivReste(r);
-    let recup = null;
-    if (r.mode === 'livraison' && reste > 0) {
-      recup = _livDemandeRecupere(r, reste);
-      if (recup === null) continue;                        // renoncé : on n'écrit rien
-    }
+    // Pointer n'est pas encaisser (cf. delivMarkRemis) : aucune question d'argent
+    // ici. Le solde reste dû et la commande reste une créance au cockpit.
     _livSetEtat(r.kind, r.id, 'LIVREE',
-      { ref:r.ref, client:r.client, mode: r.mode, montantRecupere: recup });
+      { ref:r.ref, client:r.client, mode: r.mode });
     n++;
   }
   // Une course livrée sort des vues « en cours » : la laisser cochée afficherait
   // une barre de sélection au-dessus d'un tableau qui ne la contient plus.
-  rows.forEach(r => _delivSel.delete(_delivSelKey(r)));
-  showToast(n ? n + ' course(s) livrée(s)' : 'Ces courses sont déjà livrées', n ? 'success' : 'info');
+  cibles.forEach(r => _delivSel.delete(_delivSelKey(r)));
+  const reste = cibles.reduce((s, r) => s + _delivReste(r), 0);
+  let msg = n ? n + ' course(s) livrée(s)' : 'Ces courses sont déjà livrées';
+  if (n && reste > 0) msg += ' · ' + fmt(reste) + ' encore à encaisser';
+  if (horsEcran.length) msg += ' — ' + horsEcran.length
+    + ' course(s) cochée(s) mais hors du filtre affiché n\'ont PAS été pointées';
+  showToast(msg, horsEcran.length ? 'info' : (n ? 'success' : 'info'));
   renderLivraisons(); _cmdRenderBodySafe();
   return n;
 }
@@ -22699,16 +22715,20 @@ function _delivReste(r){
 // une créance, visible dans le cockpit Commandes.
 function delivMarkRemis(kind, id){
   const r = _delivBuildRows().find(x => x.kind === kind && String(x.id) === String(id));
-  if (!r) return;
+  if (!r) { showToast('Course introuvable : la liste a changé, rouvrez la page Livraisons', 'error'); return; }
   if (r.livStatut === 'LIVREE'){ showToast('Cette course est déjà pointée livrée', 'info'); return; }
   const reste = _delivReste(r);
-  let recup = null;
-  if (r.mode === 'livraison' && reste > 0) {
-    recup = _livDemandeRecupere(r, reste);
-    if (recup === null) return;                            // renoncé : rien n'est écrit
-  }
+  // POINTER N'EST PAS ENCAISSER. Ce geste demandait le montant récupéré par un
+  // window.prompt() dès qu'un solde restait dû, et abandonnait sans un mot quand
+  // la réponse était nulle — Échap, Annuler, ou le navigateur qui a coupé les
+  // boîtes de dialogue (« Empêcher cette page de créer des boîtes de dialogue
+  // supplémentaires » : tout prompt suivant renvoie null, sans rien afficher).
+  // Le 18/12/2026, deux commandes en mode livraison avec solde sont ainsi restées
+  // non pointées alors qu'elles semblaient traitées, pendant que les retraits
+  // passaient. L'argent se saisit en caisse, seul endroit qui crée une vente :
+  // bouton « Encaisser » juste à côté. Ici on constate la remise, rien d'autre.
   _livSetEtat(kind, id, 'LIVREE',
-    { ref:r.ref, client:r.client, mode: r.mode, montantRecupere: recup });
+    { ref:r.ref, client:r.client, mode: r.mode });
   _delivSel.delete(_delivSelKey(r));
   showToast(r.client + ' — ' + (r.mode === 'livraison' ? 'livrée' : 'remise au client')
     + (reste > 0 ? ' · reste ' + fmt(reste) + ' à encaisser' : ' · soldée'), 'success');
@@ -22747,7 +22767,7 @@ function delivMarkRetour(kind, id, statut){
     if (motif === null) return;                 // Échap = on ne touche à rien
     _livSetEtat(kind, id, statut, { ref:r.ref, client:r.client, note:motif });
   } else {
-    _livSetEtat(kind, id, 'LIVREE', { ref:r.ref, client:r.client });
+    _livSetEtat(kind, id, 'LIVREE', { ref:r.ref, client:r.client, mode: r.mode });
   }
   const lbl = (_LIV_LABELS[statut] || [])[2] || statut;
   showToast(r.client + ' — ' + lbl, statut === 'LIVREE' ? 'success' : 'info');
@@ -24060,6 +24080,31 @@ function _delivToolbar(cnt) {
       <button class="pcok-iconbtn" title="Imprimer le planning de livraison" onclick="printLivraisons()">Imprimer</button>
     </div>
   </div>`;
+}
+
+// RAPPEL PERMANENT : livré ne vaut pas payé.
+// Une commande remise au client avec un solde ouvert est une créance, et elle le
+// reste tant que la caisse n'a rien encaissé. Le pointage de livraison ne demande
+// plus d'argent (cf. delivMarkRemis) : en contrepartie, ce qui reste dû est affiché
+// en tête de la page Livraisons, en permanence, avec le nombre de courses et la
+// somme — et un bouton qui ouvre directement la file « À encaisser ». Réservé aux
+// rôles qui voient l'argent : pour un coursier ou l'atelier, la course est close.
+function _delivRappelEncaissements(rows) {
+  if (!_DELIV_MONEY_ROLES.includes(currentUser?.role)) return '';
+  const dus = rows.filter(r => _delivBucketMatch(r, 'A_ENCAISSER'));
+  if (!dus.length) return '';
+  const somme = dus.reduce((s, r) => s + _delivReste(r), 0);
+  const actif = _delivState.filter === 'A_ENCAISSER';
+  const tete  = dus.slice().sort((a, b) => _delivReste(b) - _delivReste(a)).slice(0, 3)
+    .map(r => _pcokEsc(r.client) + ' ' + fmt(_delivReste(r))).join(' · ');
+  return `<div class="pcok-rappel" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 10px;padding:10px 14px;border:1px solid #fecaca;border-left:3px solid #dc2626;border-radius:12px;background:#fef2f2">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#dc2626" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      <div style="flex:1;min-width:220px">
+        <div style="font-size:13px;font-weight:700;color:#991b1b">Livrées, pas encaissées — ${dus.length} course(s) · ${fmt(somme)} à récupérer</div>
+        <div style="font-size:11px;color:#b91c1c;margin-top:2px">L'article est remis au client, le solde reste dû.${tete ? ' Les plus gros : ' + tete + '.' : ''}</div>
+      </div>
+      ${actif ? '' : `<button class="pcok-btn" style="background:#dc2626;color:#fff;border:none" onclick="setDelivFilter('A_ENCAISSER')">Voir les ${dus.length} à encaisser</button>`}
+    </div>`;
 }
 
 function _delivAlertCards(rows) {

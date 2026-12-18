@@ -19,7 +19,7 @@ const SHEET_ID = '1Lsf_OhhuKYlSE3S_OpJwzUEy78LBdFDj_1dmYuT70eo'; // ← votre ID
 //
 // La partie après le point médian décrit le dernier changement : elle sert à
 // l'humain qui lit la réponse, le numéro seul sert à la comparaison.
-const SERVER_VERSION = "13 · 2026-12-18 · rattacher à une épreuve le fichier qui dort sur Drive";
+const SERVER_VERSION = "14 · 2026-12-18 · pointer livré n'encaisse plus, le reste dû est inscrit sur la course";
 
 // Feuilles existantes POS
 const SHEET_PRODUCTS     = 'Produits';
@@ -1840,8 +1840,10 @@ function handleDeleteCourseLibre(data) {
 //   • le coursier est OBLIGATOIRE — pas de départ anonyme ;
 //   • le solde à récupérer est inscrit au départ, calculé par le SERVEUR
 //     (même règle que B : il découle du total et des encaissements) ;
-//   • à l'arrivée (LIVREE), le montant réellement récupéré est déclaré, et la
-//     remise de ces fonds est suivie comme celle de la caisse (cf. C).
+//   • à l'arrivée (LIVREE), le montant rapporté PEUT être déclaré, et la remise
+//     de ces fonds est alors suivie comme celle de la caisse (cf. C) — mais le
+//     pointage de la livraison ne l'attend pas (cf. D.3) : constater la remise
+//     au client et déclarer de l'argent sont deux gestes séparés.
 // Les retraits en boutique (`kind` sans livraison physique) ne sont pas
 // concernés : il n'y a ni coursier ni transport.
 const LIV_COL_SOLDE_   = 13;  // Solde_A_Recuperer … Fonds_Remis_Par
@@ -1892,8 +1894,14 @@ function _saveLivraisonEtat_(data) {
   }
 
   // D.2 — le solde à récupérer est calculé par le serveur, au départ.
+  // Le solde est aussi inscrit AU POINTAGE DE LIVRAISON, et pas seulement au
+  // départ : une remise au comptoir (retrait) n'a jamais de départ, sa ligne
+  // naissait donc avec un solde à 0 alors que la commande restait due — c'est
+  // ce qu'on a vu sur CMD-1045 (320 000 Ar dus, colonne solde à 0). « Livré »
+  // n'encaisse rien, mais la somme due est inscrite sur la course : elle se
+  // rappelle ensuite toute seule (bande de rappel et file « À encaisser »).
   let solde = Number(prec[LIV_COL_SOLDE_ - 1]) || 0;
-  if (statut === 'EN_LIVRAISON' && String(e.kind) === 'commande') {
+  if ((statut === 'EN_LIVRAISON' || statut === 'LIVREE') && String(e.kind) === 'commande') {
     const shc = ss.getSheetByName(SHEET_COMMANDES);
     const rc  = shc ? _findRow_(shc, 1, String(e.id)) : 0;
     if (rc) {
@@ -1902,14 +1910,22 @@ function _saveLivraisonEtat_(data) {
     }
   }
 
-  // D.3 — à l'arrivée, ce que le coursier rapporte est déclaré.
+  // D.3 — POINTER « LIVRÉ » N'EST PAS ENCAISSER.
+  // Cette écriture exigeait le montant récupéré dès qu'un solde restait dû, et
+  // refusait la livraison sans lui. Deux gestes de métier distincts se trouvaient
+  // soudés : constater que le client a reçu sa commande, et déclarer de l'argent.
+  // Conséquence vécue le 18/12/2026 : côté app, la question du montant passait par
+  // un window.prompt() ; annulé — ou bloqué par le navigateur, qui renvoie null dès
+  // qu'il a coupé les boîtes de dialogue — la ligne était sautée SANS un mot. Deux
+  // commandes (Bao Vola, Sabira Ramdjee) sont restées non livrées alors que
+  // l'utilisateur les croyait pointées, pendant que les retraits, eux, passaient.
+  // Désormais : le pointage de livraison n'exige plus rien. Le solde reste inscrit
+  // sur la course (Solde_A_Recuperer, posé au départ) et la commande reste une
+  // créance visible dans le cockpit. L'argent n'entre que par la caisse — le seul
+  // endroit qui crée une vente. `montantRecupere` reste accepté s'il est transmis
+  // (déclaration de ce que le coursier rapporte), mais n'est plus une condition.
   let recupere = Number(prec[LIV_COL_SOLDE_] ) || 0;
   if (statut === 'LIVREE' && physique) {
-    if (solde > CLOTURE_TOL_ && e.montantRecupere == null) {
-      return { ok:false, error:'Livraison refusée : déclarez le montant récupéré par le coursier (solde annoncé ' +
-                               solde + ' Ar, 0 si rien n\'a été perçu)',
-               champManquant:'montantRecupere', soldeARecuperer:solde };
-    }
     if (e.montantRecupere != null) {
       recupere = Math.max(0, Number(e.montantRecupere) || 0);
       if (recupere > solde + CLOTURE_TOL_) {
