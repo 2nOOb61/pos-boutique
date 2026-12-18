@@ -19,7 +19,7 @@ const SHEET_ID = '1Lsf_OhhuKYlSE3S_OpJwzUEy78LBdFDj_1dmYuT70eo'; // ← votre ID
 //
 // La partie après le point médian décrit le dernier changement : elle sert à
 // l'humain qui lit la réponse, le numéro seul sert à la comparaison.
-const SERVER_VERSION = "12 · 2026-12-18 · l'épreuve est créée là où le partage marche, puis rangée chez le client";
+const SERVER_VERSION = "13 · 2026-12-18 · rattacher à une épreuve le fichier qui dort sur Drive";
 
 // Feuilles existantes POS
 const SHEET_PRODUCTS     = 'Produits';
@@ -353,7 +353,7 @@ const AUTH_PUBLIC_ = ['ping', 'login', 'logout'];
 const AUTH_ADMIN_  = ['saveUser','deleteUser','initSheets','setupBackup','migrateCommandeIds',
                       'migrateDedupDossiers','recalcProgression','recalcRestes',
                       'diagCommandeErrors','fixCommandeErrors',
-                      'setupSuiviBat','rangerFichiersBat'];
+                      'setupSuiviBat','rangerFichiersBat','rattacherFichiersBat'];
 
 function _authMode_() {
   try {
@@ -544,6 +544,7 @@ function doPost(e) {
     else if (action === 'setupSuiviBat')     result = handleSetupSuiviBat(data);
     else if (action === 'getDossierDriveFolder') result = handleGetDossierDriveFolder(data);
     else if (action === 'rangerFichiersBat') result = handleRangerFichiersBat(data);
+    else if (action === 'rattacherFichiersBat') result = handleRattacherFichiersBat(data);
     else if (action === 'clearAllData')      result = handleClearAllData(data);
     else if (action === 'addComment')        result = handleAddComment(data);
     else if (action === 'setCommentReactions') result = handleSetCommentReactions(data);
@@ -7077,6 +7078,224 @@ function handleRangerFichiersBat(data) {
       out.deplaces + ' déplacés, ' + out.dejaEnPlace + ' déjà en place, lignes ' + out.depuisLigne + '→' + out.jusquaLigne
       + (out.termine ? ' (terminé)' : ' (à relancer)'));
   }
+  return out;
+}
+
+// ── Rattrapage : rendre à une épreuve le fichier qu'elle a perdu ──────────
+// Du 15 au 17 décembre 2026, `handleUploadFile` répondait ok:false alors que le
+// fichier était bel et bien monté : le POS, qui lit un ok:false comme un refus
+// définitif, effaçait sa copie locale. Résultat : des épreuves dont le visuel
+// dort sur Drive, dans le bon sous-dossier, mais dont la feuille n'a aucun lien.
+// La fiche annonce « pas de fichier joint » à la PAO comme au commercial.
+//
+// Cette action RECALCULE le rattachement au lieu d'exécuter une liste figée :
+// elle repart de la feuille et de Drive, donc elle est juste par construction,
+// elle est idempotente (un round qui a déjà un fichier n'est pas touché) et elle
+// resservira si le cas se reproduit.
+//
+// Appariement : le POS nomme ses envois `<TAG>-<dossierId>-<horodatage>-<n>.<ext>`,
+// où l'horodatage est posé juste après la création du round. Un fichier revient
+// donc au round du MÊME dossier et du MÊME type dont la création précède, au plus
+// près, cet horodatage — pas au plus récent, pas au premier venu.
+//
+// Mode PLAN par défaut : `appliquer:true` est exigé pour écrire quoi que ce soit.
+// Le plan ne touche NI la feuille NI Drive, et ne crée aucune arborescence : un
+// dossier sans arborescence est signalé, pas fabriqué.
+function handleRattacherFichiersBat(data) {
+  var appliquer = (data.appliquer === true || data.appliquer === 'true');
+  var corbeille = (data.supprimerDoublons === true || data.supprimerDoublons === 'true');
+  var only      = String(data.dossierId || '').trim();
+  var limite    = Math.max(1, Math.min(200, Number(data.limite) || 80));
+  var user      = String(data.user || 'système');
+  var t0 = Date.now(), BUDGET_MS = 270000;
+
+  var ss = getSS();
+  var sh = ss.getSheetByName(SHEET_BATS);
+  if (!sh) return { ok:false, error:'Feuille BATs introuvable' };
+  var last = sh.getLastRow();
+  // Une feuille vide ne prouve rien (lecture ratée, feuille renommée) : s'abstenir.
+  if (last <= 1) return { ok:false, error:'Feuille BATs vide — rien à rattacher, ou lecture incomplète : vérifier avant d\'insister' };
+  var width = Math.min(BAT_HEADERS_.length, sh.getLastColumn());
+  if (width < 18) return { ok:false, error:'Feuille BATs au format ancien (' + width + ' colonnes) : pas de colonne Files/Kind, rien à faire ici' };
+  var rows = sh.getRange(2, 1, last - 1, width).getValues();
+
+  var out = { ok:true, mode: appliquer ? 'APPLIQUE' : 'PLAN', lignesTotal: rows.length,
+              epreuvesSansFichier:0, rattachees:0, fichiersLies:0, doublonsVus:0,
+              doublonsCorbeille:0, sansCandidat:[], sansArborescence:[], ambigus:[], erreurs:[],
+              exemples:[], termine:true };
+
+  // 1. Tous les rounds, et parmi eux ceux qui n'ont AUCUN fichier.
+  var tous = [], orphelins = [];
+  for (var i = 0; i < rows.length; i++) {
+    var r   = rows[i];
+    var did = String(r[1] || '').trim();
+    if (!did) continue;
+    var kind = (String(r[17] || '').toLowerCase() === 'simulation') ? 'simulation' : 'bat';
+    var nbFiles = 0;
+    if (r[16]) { try { var pf = JSON.parse(r[16]); if (Array.isArray(pf)) nbFiles = pf.filter(function (f) { return f && (f.viewUrl || f.url); }).length; } catch (_) {} }
+    var round = { ligne: i + 2, id: String(r[0] || ''), dossierId: did, kind: kind,
+                  numero: String(r[2] || ''), version: Number(r[3]) || 0,
+                  creeMs: new Date(String(r[11] || '')).getTime() || 0,
+                  creePar: String(r[10] || ''), aFichier: (nbFiles > 0 || !!String(r[7] || '').trim()),
+                  monoVide: !String(r[7] || '').trim() };
+    tous.push(round);
+    if (round.aFichier) continue;
+    if (only && did !== only) continue;
+    orphelins.push(round);
+  }
+  out.epreuvesSansFichier = orphelins.length;
+  if (!orphelins.length) { out.message = 'Aucune épreuve sans fichier : rien à rattacher.'; return out; }
+
+  // 2. Un passage par couple (dossier, type d'épreuve) : les rounds d'un même
+  //    couple partagent le sous-dossier Drive, on ne le lit qu'une fois.
+  var groupes = {}, ordre = [];
+  orphelins.forEach(function (o) {
+    var k = o.dossierId + '|' + o.kind;
+    if (!groupes[k]) { groupes[k] = []; ordre.push(k); }
+    groupes[k].push(o);
+  });
+
+  for (var g = 0; g < ordre.length; g++) {
+    if (out.rattachees >= limite) { out.termine = false; out.arretePourLimite = true; break; }
+    if ((Date.now() - t0) > BUDGET_MS) { out.termine = false; out.arretePourTemps = true; break; }
+
+    var cle   = ordre[g].split('|');
+    var did   = cle[0], kind = cle[1];
+    var liste = groupes[ordre[g]];
+
+    // Arborescence LUE, jamais créée : le plan ne doit rien fabriquer, et un
+    // dossier sans arborescence n'a de toute façon aucun fichier à rendre.
+    var mapSh = ensureSheet(ss, SHEET_DRIVE_MAP, DRIVE_MAP_HEADERS_);
+    var found = _driveMapFind_(mapSh, did);
+    var subId = '';
+    if (found && found.values[3]) {
+      var arbo = _arboFromRow_(did, found.values);
+      subId = String(arbo.subs[kind] || '');
+    }
+    if (!subId) { out.sansArborescence.push((liste[0].numero || did) + ' / ' + kind); continue; }
+
+    // 3. Les fichiers du sous-dossier qui portent la signature du POS.
+    var sig = new RegExp('^(SIMU|BAT)-' + did.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '-(\\d{10,})-(\\d+)\\.', 'i');
+    var parTs = {}, tsOrdre = [];
+    try {
+      var it = DriveApp.getFolderById(subId).getFiles();
+      while (it.hasNext()) {
+        var f = it.next();
+        var nom = f.getName();
+        var m = sig.exec(nom);
+        if (!m) continue;
+        var ts = Number(m[2]);
+        if (!parTs[ts]) { parTs[ts] = {}; tsOrdre.push(ts); }
+        // Même NOM = même envoi rejoué : des exemplaires identiques. On garde le
+        // premier monté et on signale les autres plutôt que de lier trois fois
+        // le même visuel.
+        if (!parTs[ts][nom]) parTs[ts][nom] = [];
+        parTs[ts][nom].push({ id: f.getId(), nom: nom, type: f.getMimeType(), taille: f.getSize(),
+                              creeMs: f.getDateCreated().getTime() });
+      }
+    } catch (e) { out.erreurs.push((liste[0].numero || did) + ' : ' + e.message); continue; }
+
+    if (!tsOrdre.length) { liste.forEach(function (o) { out.sansCandidat.push((o.numero || did) + ' ' + (o.kind === 'simulation' ? 'Simulation' : 'BAT') + ' v' + o.version); }); continue; }
+
+    // 4. Chaque envoi (un horodatage) revient au round de ce dossier et de ce type
+    //    dont la création précède, au plus près, l'horodatage du nom.
+    var memeType = tous.filter(function (t) { return t.dossierId === did && t.kind === kind; });
+    var pourRound = {};
+    tsOrdre.sort(function (a, b) { return a - b; }).forEach(function (ts) {
+      // AUCUNE tolérance : l'horodatage du nom est posé APRÈS la création du round,
+      // par la même horloge, donc il lui est forcément postérieur. Une tolérance
+      // d'une minute — essayée, mesurée sur les 836 rounds réels — faisait revenir
+      // au round SUIVANT le fichier d'une épreuve refaite dans la foulée (v1 puis v2
+      // à 17 s d'intervalle) : 116 appariements faux au lieu de 55, et ce sont les
+      // pires, ceux qui mettent le mauvais visuel sur la bonne fiche.
+      var choisi = null;
+      memeType.forEach(function (t) {
+        if (!t.creeMs || t.creeMs > ts) return;                    // créé après l'envoi : ce n'est pas lui
+        if (!choisi || t.creeMs > choisi.creeMs) choisi = t;       // le plus proche AVANT
+      });
+      // Envoi antérieur à tout round connu (horloge de poste décalée) : on le rend
+      // au round le plus proche dans le temps, faute de mieux, et on le dit.
+      if (!choisi) {
+        memeType.forEach(function (t) {
+          if (!t.creeMs) return;
+          if (!choisi || Math.abs(t.creeMs - ts) < Math.abs(choisi.creeMs - ts)) choisi = t;
+        });
+        if (choisi) out.erreurs.push((choisi.numero || did) + ' : envoi ' + new Date(ts).toISOString()
+                                     + ' antérieur à la création du round — rattaché au plus proche');
+      }
+      if (!choisi || choisi.aFichier) return;                      // round déjà servi : on n'y touche pas
+      // GARDE-FOU — deux épreuves du même dossier et du même type créées à moins de
+      // deux minutes l'une de l'autre ne se départagent pas par le nom du fichier.
+      // Mesuré sur les 836 rounds réels : c'est rare (2 ou 3 cas), mais s'y tromper
+      // mettrait le visuel de la v1 sur la fiche de la v2. On s'abstient et on le
+      // signale, plutôt que d'écrire un lien faux que personne ne viendra vérifier.
+      var proche = memeType.filter(function (t) {
+        return t.ligne !== choisi.ligne && t.creeMs && Math.abs(t.creeMs - choisi.creeMs) <= 120000;
+      });
+      if (proche.length && data.forcerAmbigus !== true && data.forcerAmbigus !== 'true') {
+        out.ambigus.push((choisi.numero || did) + ' ' + (kind === 'simulation' ? 'Simulation' : 'BAT')
+                         + ' v' + choisi.version + ' — une autre épreuve du même type créée à moins de 2 min');
+        return;
+      }
+      if (!pourRound[choisi.ligne]) pourRound[choisi.ligne] = { round: choisi, fichiers: [], doublons: [] };
+      var paquet = parTs[ts];
+      Object.keys(paquet).sort().forEach(function (nom) {
+        var copies = paquet[nom].sort(function (a, b) { return a.creeMs - b.creeMs; });
+        pourRound[choisi.ligne].fichiers.push(copies[0]);
+        for (var c = 1; c < copies.length; c++) {
+          // Doublon = même nom ET même poids : sinon ce n'est pas une copie.
+          if (copies[c].taille === copies[0].taille) pourRound[choisi.ligne].doublons.push(copies[c]);
+        }
+      });
+    });
+
+    // 5. Écriture (ou description).
+    Object.keys(pourRound).forEach(function (ligne) {
+      var paq = pourRound[ligne];
+      if (!paq.fichiers.length) return;
+      var meta = paq.fichiers.map(function (f) {
+        return { name: f.nom, type: f.type,
+                 viewUrl: 'https://drive.google.com/file/d/' + f.id + '/view',
+                 dlUrl:   'https://drive.google.com/uc?id=' + f.id + '&export=download' };
+      });
+      out.rattachees++;
+      out.fichiersLies += meta.length;
+      out.doublonsVus  += paq.doublons.length;
+      if (out.exemples.length < 40) {
+        out.exemples.push((paq.round.numero || did) + ' · ' + (kind === 'simulation' ? 'Simulation' : 'BAT')
+                          + ' v' + paq.round.version + ' · ' + paq.round.creePar + ' → '
+                          + meta.map(function (m) { return m.name; }).join(', ')
+                          + (paq.doublons.length ? ' (+' + paq.doublons.length + ' exemplaire(s) en double)' : ''));
+      }
+      if (!appliquer) return;
+      try {
+        sh.getRange(Number(ligne), 17, 1, 1).setValue(JSON.stringify(meta));
+        // mono-compat : les anciens postes et les formules de la vue lisent FileName/FileUrl.
+        if (paq.round.monoVide) {
+          sh.getRange(Number(ligne), 7, 1, 4).setValues([[meta[0].name, meta[0].viewUrl, meta[0].dlUrl, meta[0].type]]);
+        }
+        paq.round.aFichier = true;   // un second envoi du même dossier ne réécrira pas dessus
+        if (corbeille) {
+          paq.doublons.forEach(function (d) {
+            try { DriveApp.getFileById(d.id).setTrashed(true); out.doublonsCorbeille++; }
+            catch (e) { out.erreurs.push(d.nom + ' : corbeille refusée — ' + e.message); }
+          });
+        }
+      } catch (e) { out.erreurs.push('ligne ' + ligne + ' : ' + e.message); }
+    });
+  }
+
+  if (!appliquer) {
+    out.avertissement = 'PLAN : ni la feuille ni Drive n\'ont été touchés. Relancer avec '
+      + 'appliquer:true pour écrire les liens, et supprimerDoublons:true pour mettre '
+      + 'les exemplaires en double à la corbeille (récupérables 30 jours).';
+  } else {
+    _logAction_('BAT_RATTACHE_FICHIERS', user,
+      out.rattachees + ' épreuve(s) rattachée(s), ' + out.fichiersLies + ' fichier(s), '
+      + out.doublonsCorbeille + ' doublon(s) à la corbeille'
+      + (out.termine ? ' (terminé)' : ' (à relancer)'));
+  }
+  out.secondes = Math.round((Date.now() - t0) / 1000);
   return out;
 }
 
