@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '270 · 2026-12-21';
+const APP_VERSION = '271 · 2026-12-21';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -9710,7 +9710,7 @@ function submitCommandeModif() {
 }
 
 // Demande d'annulation (commercial)
-function requestCommandeCancel(id, motifPre) {
+function requestCommandeCancel(id, motifPre, silencieux) {
   const c = commandes.find(x => String(x.id) === String(id));
   if (!c || c.status !== 'pending') return;
   // Motif déjà saisi par l'appelant (chemin Livraisons, qui passe par un modal) :
@@ -9739,7 +9739,9 @@ function requestCommandeCancel(id, motifPre) {
     operateur: mod.auteurLabel,
     message: `${mod.auteurLabel} demande l'annulation de la commande de ${c.clientName} — validation requise`
   });
-  showToast('Demande d\'annulation envoyée');
+  // En lot, l'appelant fait UN compte-rendu à la fin : un toast par commande
+  // le recouvrirait et on ne lirait plus que le dernier.
+  if (!silencieux) showToast('Demande d\'annulation envoyée');
 }
 
 // ── Application d'un jeu de changements à une commande ──────────────────────
@@ -22813,12 +22815,153 @@ function _delivPeutAnnulerVente(){ return _DELIV_MONEY_ROLES.includes(currentUse
 // même geste, au même compte.
 function _delivAnnulDirect(kind){ return kind === 'reservation' ? true : isSuperAdmin(); }
 
+// Ce qu'une course doit être pour que sa vente puisse être annulée. UNE source
+// pour le bouton du tiroir, la barre de sélection et la confirmation : un écart
+// entre eux laisserait croire qu'une ligne part alors qu'elle sera écartée.
+function _delivAnnulable(r){ return !!r && r.status === 'pending'; }
+
+// Ce que le lot coûte en écritures, pour l'annoncer avant le clic.
+function _delivAnnulInfos(rows){
+  const ids  = new Set(rows.map(r => r.dossierId).filter(Boolean));
+  const tcs  = (Array.isArray(taches) ? taches : []);
+  return {
+    total:     rows.reduce((s, r) => s + (Number(r.total) || 0), 0),
+    encaisse:  rows.reduce((s, r) => s + Math.max(0, (Number(r.total) || 0) - _delivReste(r)), 0),
+    livrees:   rows.filter(r => r.livStatut === 'LIVREE'),
+    enRoute:   rows.filter(r => r.livStatut === 'EN_LIVRAISON'),
+    nDossiers: ids.size,
+    nTaches:   tcs.filter(t => ids.has(t.dossierId)).length,
+  };
+}
+
+// Le mot juste : « commande », « réservation », ou « vente » quand le lot mêle
+// les deux. Dire « commandes » devant une réservation cochée serait faux.
+function _delivMotVente(rows){
+  const k = new Set(rows.map(r => r.kind));
+  return k.size > 1 ? 'vente' : (k.has('reservation') ? 'réservation' : 'commande');
+}
+function _delivPluriel(n, mot){ return n + ' ' + mot + (n > 1 ? 's' : ''); }
+
+// Confirmation commune à l'annulation d'UNE course et à celle du lot coché.
+//   cibles    : les courses qui partiront réellement ;
+//   horsEcran : cochées mais hors du filtre affiché — jamais traitées en douce ;
+//   ecartes   : cochées mais déjà annulées ou déjà finalisées.
+// Les deux dernières sont ANNONCÉES dans la fenêtre, avant le clic : c'est la
+// règle de la page (cf. delivMarkLivree), et elle vaut doublement ici où le
+// geste défait des ventes.
+function _delivOuvrirAnnul(cibles, horsEcran, ecartes){
+  horsEcran = horsEcran || [];
+  ecartes   = ecartes   || [];
+  const n      = cibles.length;
+  const mot    = _delivMotVente(cibles);
+  const info   = _delivAnnulInfos(cibles);
+  // Les ventes qui partent VRAIMENT, et celles qui ne feront qu'une demande.
+  // Les deux groupes n'ont pas les mêmes conséquences : une demande ne touche
+  // ni le stock, ni le dossier, ni la course tant qu'elle n'est pas validée.
+  const directs = cibles.filter(r => _delivAnnulDirect(r.kind));
+  const nDirect = directs.length;
+  const toutDirect = nDirect === n;
+  const infoD = _delivAnnulInfos(directs);
+
+  pendingDelivAnnul = { cibles: cibles.map(r => ({ kind:r.kind, id:String(r.id) })) };
+  // Le tiroir de la course passe DEVANT les modals (z-index 1201 contre 500) :
+  // laissé ouvert, il recouvrirait la confirmation. Même geste que les autres
+  // actions du tiroir qui ouvrent une fenêtre (édition de date, annulation
+  // depuis le cockpit) — on ferme le tiroir, puis on demande.
+  closeDrawers();
+
+  // ── Qui part ──
+  const ctx = document.getElementById('delivAnnulContext');
+  if (ctx) {
+    if (n === 1) {
+      const r = cibles[0];
+      ctx.innerHTML = `${_pcokEsc(r.ref)} · ${_pcokEsc(r.client)}
+        <span style="display:block;font-weight:400;font-size:11.5px;margin-top:2px">${(r.items || []).length} article(s) · ${fmt(r.total)} · ${r.mode === 'livraison' ? 'Livraison' : 'Retrait boutique'}</span>`;
+    } else {
+      // La liste nominative, pas seulement un compte : on n'annule pas « 7 ventes »,
+      // on annule celles de sept clients, et il faut pouvoir les relire.
+      const vus   = cibles.slice(0, 6).map(r => `${_pcokEsc(r.ref)} · ${_pcokEsc(r.client)} — ${fmt(r.total)}`);
+      const reste = n - vus.length;
+      ctx.innerHTML = `${_delivPluriel(n, mot)} · ${fmt(info.total)} au total
+        <span style="display:block;font-weight:400;font-size:11.5px;margin-top:5px;line-height:1.6">${vus.join('<br>')}${reste > 0 ? `<br>+ ${reste} autre(s)` : ''}</span>`;
+    }
+  }
+
+  // ── Ce que l'annulation n'efface pas, et ce qu'elle ne touchera pas ──
+  const al = [];
+  if (horsEcran.length)
+    al.push(`<b>${horsEcran.length} course(s) cochée(s) mais hors du filtre affiché</b> ne seront PAS annulées : elles restent cochées. Changez de filtre pour les voir avant d'agir.`);
+  if (ecartes.length)
+    al.push(`<b>${ecartes.length} course(s) cochée(s) sont déjà annulées ou déjà finalisées</b> : elles sont laissées de côté. Une vente finalisée se rembourse en caisse, elle ne s'annule pas ici.`);
+  if (info.livrees.length) {
+    const un = info.livrees.length === 1;
+    al.push(`<b>${un ? 'Une course est pointée livrée' : info.livrees.length + ' courses sont pointées livrées'}</b> : ${un ? "l'article est déjà chez le client" : 'les articles sont déjà chez les clients'}. L'annulation ne ${un ? 'le' : 'les'} fait pas revenir — la reprise est à organiser.`);
+  }
+  if (info.enRoute.length) {
+    const noms = [...new Set(info.enRoute.map(r => (r.livEtat && r.livEtat.coursier) || '').filter(Boolean))];
+    const un = info.enRoute.length === 1;
+    al.push(`<b>${un ? 'Une course est partie en livraison' : info.enRoute.length + ' courses sont parties en livraison'}</b>${noms.length ? ' (' + _pcokEsc(noms.join(', ')) + ')' : ''} : prévenez ${noms.length > 1 ? 'les coursiers' : 'le coursier'}, ${un ? 'elle sera pointée « annulée' : 'elles seront pointées « annulées'} en route ».`);
+  }
+  if (info.encaisse > 0)
+    al.push(`<b>${fmt(info.encaisse)} déjà encaissés</b> restent au journal : le remboursement ou l'avoir se passe en caisse, l'annulation ne les efface pas.`);
+  const warn = document.getElementById('delivAnnulWarn');
+  if (warn) {
+    warn.innerHTML = al.map(t => '<div>' + t + '</div>').join('');
+    warn.style.display = al.length ? '' : 'none';
+  }
+
+  // ── Ce que le bouton va faire ──
+  const puce = t => '<div style="display:flex;gap:6px"><span style="color:var(--color-danger)">•</span><span>' + t + '</span></div>';
+  const eff  = document.getElementById('delivAnnulEffets');
+  if (eff) {
+    const lignes = [];
+    if (nDirect) {
+      lignes.push((nDirect === 1 ? 'La ' + mot + ' passe' : _delivPluriel(nDirect, mot) + ' passent')
+        + ' « Annulée » dans tout le POS — cockpit, calendrier, Google Sheets.');
+      lignes.push('Le stock des articles en catalogue est restitué.');
+      // On compte TOUTES les tâches du dossier, pas seulement les ouvertes :
+      // l'annulation d'une vente passe par _deleteTachesForDossier, qui vide le
+      // dossier (terminées comprises). Annoncer les seules tâches ouvertes
+      // promettrait moins que ce qui se passe.
+      lignes.push(infoD.nDossiers
+        ? (infoD.nDossiers === 1 ? 'Le dossier de production est abandonné' : 'Les ' + infoD.nDossiers + ' dossiers de production sont abandonnés')
+          + (infoD.nTaches ? ' et leurs ' + infoD.nTaches + ' tâche(s) quittent les postes d\'atelier.' : ', aucune tâche à retirer.')
+        : 'Aucun dossier de production lié.');
+      lignes.push(nDirect === 1 ? 'La course sort des échéances de livraison.' : 'Les courses sortent des échéances de livraison.');
+    }
+    if (nDirect < n)
+      lignes.push(`<b>${_delivPluriel(n - nDirect, 'commande')}</b> ne ${n - nDirect > 1 ? 'partent' : 'part'} pas directement : votre compte ouvre une DEMANDE d'annulation, validée par le super administrateur dans le cockpit Commandes. Rien n'y est modifié tant qu'il ne l'a pas validée.`);
+    eff.innerHTML = lignes.map(puce).join('');
+  }
+
+  // ── Titre et bouton ──
+  const titre = document.getElementById('delivAnnulTitre');
+  // Lot mixte (le compte annule les réservations mais doit demander pour les
+  // commandes) : le titre dit les DEUX, sinon il promettrait une annulation
+  // là où il n'y aura qu'une demande en attente de validation.
+  const libel = toutDirect
+    ? (n === 1 ? 'Annuler la ' + mot : 'Annuler ' + _delivPluriel(n, mot))
+    : (nDirect === 0
+        ? (n === 1 ? 'Demander l\'annulation' : 'Demander l\'annulation de ' + _delivPluriel(n, mot))
+        : 'Annuler ' + _delivPluriel(nDirect, _delivMotVente(directs))
+          + ' et demander ' + _delivPluriel(n - nDirect, 'annulation'));
+  if (titre) titre.textContent = libel;
+  const go = document.getElementById('delivAnnulGo');
+  // Un libellé de bouton tient sur une ligne : au-delà, le titre porte le détail.
+  if (go) { go.textContent = libel.length > 34 ? 'Confirmer' : libel; go.disabled = false; }
+  const mt = document.getElementById('delivAnnulMotif');
+  if (mt) mt.value = '';
+
+  openModal('delivAnnulModal');
+}
+
+// UNE course, depuis son tiroir.
 function openDelivAnnulVente(kind, id){
   if (!_delivPeutAnnulerVente()) { showToast('Annuler une vente est réservé aux rôles commerciaux', 'error'); return; }
   const r = _delivBuildRows().find(x => x.kind === kind && String(x.id) === String(id));
   if (!r) { showToast('Course introuvable : la liste a changé, rouvrez la page Livraisons', 'error'); return; }
-  const quoi = kind === 'reservation' ? 'réservation' : 'commande';
-  if (r.status === 'cancelled') { showToast('Cette ' + quoi + ' est déjà annulée', 'info'); return; }
+  const mot = kind === 'reservation' ? 'réservation' : 'commande';
+  if (r.status === 'cancelled') { showToast('Cette ' + mot + ' est déjà annulée', 'info'); return; }
   // Vente finalisée = vente encaissée en caisse. On ne la « dévend » pas d'un
   // bouton de livraison : c'est un remboursement ou un avoir, et ça se passe
   // à la caisse. Dit explicitement plutôt que refusé en silence.
@@ -22826,106 +22969,70 @@ function openDelivAnnulVente(kind, id){
     showToast('Vente déjà finalisée : le remboursement ou l\'avoir se fait en caisse, pas ici', 'error');
     return;
   }
-  const direct = _delivAnnulDirect(kind);
-  pendingDelivAnnul = { kind: String(kind), id: String(id), direct };
-  // Le tiroir de la course passe DEVANT les modals (z-index 1201 contre 500) :
-  // laissé ouvert, il recouvrirait la confirmation. Même geste que les autres
-  // actions du tiroir qui ouvrent une fenêtre (édition de date, annulation
-  // depuis le cockpit) — on ferme le tiroir, puis on demande.
-  closeDrawers();
-
-  const ctx = document.getElementById('delivAnnulContext');
-  if (ctx) ctx.innerHTML = `${_pcokEsc(r.ref)} · ${_pcokEsc(r.client)}
-    <span style="display:block;font-weight:400;font-size:11.5px;margin-top:2px">${(r.items || []).length} article(s) · ${fmt(r.total)} · ${r.mode === 'livraison' ? 'Livraison' : 'Retrait boutique'}</span>`;
-
-  // Ce qui doit être dit AVANT le clic : l'article déjà remis, l'argent déjà
-  // encaissé, la course déjà partie. Aucun des trois ne BLOQUE l'annulation —
-  // ils changent ce qu'il reste à faire après, et l'utilisateur doit le savoir
-  // pendant qu'il peut encore reculer.
-  const encaisse = Math.max(0, (Number(r.total) || 0) - _delivReste(r));
-  const al = [];
-  if (r.livStatut === 'LIVREE')
-    al.push('Course pointée <b>livrée</b> : l\'article est déjà chez le client. L\'annulation ne le fait pas revenir — la reprise est à organiser.');
-  if (r.livStatut === 'EN_LIVRAISON')
-    al.push('Course <b>partie en livraison</b>' + (r.livEtat && r.livEtat.coursier ? ' avec ' + _pcokEsc(r.livEtat.coursier) : '')
-      + ' : prévenez le coursier, elle sera pointée « annulée en route ».');
-  if (encaisse > 0)
-    al.push('<b>' + fmt(encaisse) + ' déjà encaissés</b> restent au journal : le remboursement ou l\'avoir se passe en caisse, l\'annulation ne les efface pas.');
-  const warn = document.getElementById('delivAnnulWarn');
-  if (warn) {
-    warn.innerHTML = al.map(t => '<div>' + t + '</div>').join('');
-    warn.style.display = al.length ? '' : 'none';
-  }
-
-  // Ce que le bouton va faire, chiffré quand ça peut l'être. On compte TOUTES
-  // les tâches du dossier, pas seulement les ouvertes : l'annulation d'une vente
-  // passe par _deleteTachesForDossier, qui vide le dossier (terminées comprises).
-  // Annoncer les seules tâches ouvertes promettrait moins que ce qui se passe.
-  const nTaches = r.dossierId
-    ? (Array.isArray(taches) ? taches : []).filter(t => t.dossierId === r.dossierId).length
-    : 0;
-  const eff = document.getElementById('delivAnnulEffets');
-  if (eff) eff.innerHTML = direct
-    ? [
-        (kind === 'reservation' ? 'La réservation' : 'La commande') + ' passe « Annulée » dans tout le POS — cockpit, calendrier, Google Sheets.',
-        'Le stock des articles en catalogue est restitué.',
-        r.dossierId
-          ? ('Le dossier de production est abandonné' + (nTaches
-              ? ' et ses ' + nTaches + ' tâche(s) quittent les postes d\'atelier.'
-              : ', aucune tâche à retirer.'))
-          : 'Aucun dossier de production lié à cette vente.',
-        'La course sort des échéances de livraison.',
-      ].map(t => '<div style="display:flex;gap:6px"><span style="color:var(--color-danger)">•</span><span>' + t + '</span></div>').join('')
-    : '<div>Votre compte n\'annule pas une commande directement : la demande part au super administrateur, qui la valide dans le cockpit Commandes. <b>Rien n\'est modifié tant qu\'il ne l\'a pas validée.</b></div>';
-
-  const titre = document.getElementById('delivAnnulTitre');
-  if (titre) titre.textContent = direct ? ('Annuler la ' + quoi) : 'Demander l\'annulation';
-  const go = document.getElementById('delivAnnulGo');
-  if (go) { go.textContent = direct ? ('Annuler la ' + quoi) : 'Envoyer la demande'; go.disabled = false; }
-  const mot = document.getElementById('delivAnnulMotif');
-  if (mot) mot.value = '';
-
-  openModal('delivAnnulModal');
+  _delivOuvrirAnnul([r], [], []);
 }
 
-async function confirmDelivAnnulVente(){
-  if (!pendingDelivAnnul) return;
-  const { kind, id, direct } = pendingDelivAnnul;
-  const motif = (document.getElementById('delivAnnulMotif')?.value || '').trim().slice(0, 500);
-  const go    = document.getElementById('delivAnnulGo');
-  const _fin  = () => { closeModal('delivAnnulModal'); pendingDelivAnnul = null; };
-
-  // La liste a pu changer sous nos pieds (rechargement, autre poste) : on
-  // re-cherche la course au lieu de faire confiance à ce qui était à l'écran.
-  const r = _delivBuildRows().find(x => x.kind === kind && String(x.id) === String(id));
-  if (!r || r.status !== 'pending') {
-    showToast('Vente déjà annulée ou finalisée ailleurs — rien n\'a été écrit', 'error');
-    _fin(); closeDrawers(); renderLivraisons(); return;
-  }
-
-  // Pas habilité à annuler : on envoie une DEMANDE, avec le motif déjà saisi ici.
-  if (!direct) {
-    _fin(); closeDrawers();
-    requestCommandeCancel(id, motif);
+// LE LOT COCHÉ, depuis la barre de sélection.
+// Même garde-fou que delivMarkLivree : `_delivSel` survit aux changements de
+// filtre, de mode, de date et de tri, et `_delivSelRows()` balaie TOUT le jeu de
+// données. Une case cochée puis masquée resterait armée et partirait avec le
+// lot — ici elle annulerait une vente que personne n'a sous les yeux. On ne
+// retient donc que ce qui est affiché, et on annonce le reste.
+function openDelivAnnulSelection(){
+  if (!_delivPeutAnnulerVente()) { showToast('Annuler une vente est réservé aux rôles commerciaux', 'error'); return; }
+  const rows = _delivSelRows();
+  if (!rows.length) { showToast("Cochez d'abord les courses à annuler", 'error'); return; }
+  const vues = new Set(_delivSortRows(_delivFilterRows(_delivBuildRows()))
+                        .slice(0, _delivLimit).map(_delivSelKey));
+  const horsEcran = rows.filter(r => !vues.has(_delivSelKey(r)));
+  const visibles  = rows.filter(r =>  vues.has(_delivSelKey(r)));
+  const cibles    = visibles.filter(_delivAnnulable);
+  const ecartes   = visibles.filter(r => !_delivAnnulable(r));
+  if (!cibles.length) {
+    showToast(ecartes.length
+      ? 'Rien à annuler : ces courses sont déjà annulées ou déjà finalisées'
+      : 'Rien à annuler dans le filtre affiché — ' + horsEcran.length + ' course(s) cochée(s) sont hors écran', 'info');
     return;
   }
+  _delivOuvrirAnnul(cibles, horsEcran, ecartes);
+}
 
-  const par = currentUser?.label || currentUser?.username || 'admin';
-  if (go) { go.disabled = true; go.textContent = 'Annulation…'; }
+// ── Suspension des rendus pendant un lot ───────────────────────────────────
+// _applyCommandeCancel redessine le catalogue, le stock et le cockpit Commandes
+// À CHAQUE appel, et réécrit tout localStorage avec lui. Sur une vente c'est
+// invisible ; sur un lot, c'est autant de rendus complets d'une page qui porte
+// plus d'un millier de commandes — l'écran se fige le temps de la boucle. On
+// neutralise ces fonctions pendant le lot et on redessine UNE fois à la fin.
+// Le rétablissement passe par un `finally` et refait la sauvegarde : même si la
+// boucle casse au milieu, rien ne reste en mémoire seule.
+const _DELIV_RENDUS_LOURDS = ['saveData','renderProducts','renderStockTable','renderCommandes','renderReservations'];
+function _delivSuspendreRendus(){
+  const gardes = {};
+  _DELIV_RENDUS_LOURDS.forEach(nom => {
+    if (typeof window[nom] === 'function') { gardes[nom] = window[nom]; window[nom] = function(){}; }
+  });
+  return gardes;
+}
+function _delivRetablirRendus(gardes){
+  Object.keys(gardes).forEach(nom => { window[nom] = gardes[nom]; });
+  try { saveData(); } catch(e) {}
+  try { renderProducts(); renderStockTable(); renderCommandes(); renderReservations(); } catch(e) {}
+  try { updateCmdBadge(); updateResBadge(); } catch(e) {}
+}
 
+// Annule UNE vente : la vente elle-même, son dossier de production, sa course.
+// Rend ce qui s'est passé, pour que l'appelant puisse en faire un compte-rendu
+// honnête — y compris quand le serveur n'a pas suivi.
+async function _delivAnnulerUneVente(r, par, motif){
   // 1) LA VENTE. Même chemin que la page Commandes / l'abandon de dossier :
   // stock restitué, statut « Annulée », synchro Sheets + Airtable, notification.
-  if (kind === 'commande') {
-    const c = (Array.isArray(commandes) ? commandes : []).find(x => String(x.id) === String(id));
-    if (!c || c.status !== 'pending') {
-      showToast('Commande introuvable ou déjà traitée', 'error'); _fin(); renderLivraisons(); return;
-    }
+  if (r.kind === 'commande') {
+    const c = (Array.isArray(commandes) ? commandes : []).find(x => String(x.id) === String(r.id));
+    if (!c || c.status !== 'pending') return { ok:false, ecartee:true };
     _applyCommandeCancel(c);
   } else {
-    const res = (Array.isArray(reservations) ? reservations : []).find(x => String(x.id) === String(id));
-    if (!res || res.status !== 'pending') {
-      showToast('Réservation introuvable ou déjà traitée', 'error'); _fin(); renderLivraisons(); return;
-    }
+    const res = (Array.isArray(reservations) ? reservations : []).find(x => String(x.id) === String(r.id));
+    if (!res || res.status !== 'pending') return { ok:false, ecartee:true };
     // Même traitement que cancelReservation, sans sa confirmation : l'utilisateur
     // vient de confirmer dans le modal, on ne lui redemande pas.
     (Array.isArray(res.items) ? res.items : []).forEach(item => {
@@ -22952,16 +23059,17 @@ async function confirmDelivAnnulVente(){
   // 2) LE DOSSIER DE PRODUCTION. Sans ce marqueur, l'atelier continuerait
   // d'afficher le dossier et ses étapes alors que la vente n'existe plus.
   // Source COMMANDE : la vente a été annulée, la production n'a plus d'objet.
+  let dossierOk = null;
   const d = r.dossierId ? _dossierParId(r.dossierId) : null;
   if (d && !_dossierAnnule(d)) {
     const mk = { on:true, par, le:new Date().toISOString(), motif, source:'COMMANDE' };
     if (APPS_SCRIPT_URL) {
       const rep = await apiCall({ action:'annulerDossier', id:r.dossierId, par, motif, source:'COMMANDE' }).catch(() => null);
       d.annulation = (rep && rep.ok && rep.annulation) ? rep.annulation : mk;
-      if (!rep || !rep.ok)
-        showToast('Dossier de production : abandon noté en local, le serveur n\'a pas répondu', 'error');
+      dossierOk = !!(rep && rep.ok);
     } else {
       d.annulation = mk;
+      dossierOk = true;
     }
     // Filet local : l'annulation de la vente a déjà vidé le dossier de ses tâches
     // (_deleteTachesForDossier). Mais celui-ci REMET TOUT si le serveur refuse,
@@ -22979,17 +23087,67 @@ async function confirmDelivAnnulVente(){
   // disent ce qu'elle est devenue. Une course déjà pointée LIVREE garde son
   // état : elle a bel et bien été remise, l'annulation ne réécrit pas l'histoire.
   if (r.livStatut === 'EN_LIVRAISON')
-    _livSetEtat(kind, id, 'ANNULEE', { ref:r.ref, client:r.client, note: motif || 'Vente annulée' });
+    _livSetEtat(r.kind, r.id, 'ANNULEE', { ref:r.ref, client:r.client, note: motif || 'Vente annulée' });
   _delivSel.delete(_delivSelKey(r));
+
+  return { ok:true, dossierOk };
+}
+
+async function confirmDelivAnnulVente(){
+  if (!pendingDelivAnnul) return;
+  const cibles = pendingDelivAnnul.cibles || [];
+  const motif  = (document.getElementById('delivAnnulMotif')?.value || '').trim().slice(0, 500);
+  const go     = document.getElementById('delivAnnulGo');
+  const _fin   = () => { closeModal('delivAnnulModal'); pendingDelivAnnul = null; };
+  if (!cibles.length) { _fin(); return; }
+
+  const par = currentUser?.label || currentUser?.username || 'admin';
+  const lot = cibles.length > 1;
+  // On relit la liste MAINTENANT : entre l'ouverture de la fenêtre et le clic,
+  // un autre poste a pu finaliser ou annuler l'une de ces ventes.
+  const rows = _delivBuildRows();
+  const bilan = { annulees:0, demandes:0, ecartees:0, dossiers:0, serveurKO:[] };
+
+  if (go) go.disabled = true;
+  const gardes = lot ? _delivSuspendreRendus() : null;
+  try {
+    let i = 0;
+    for (const cible of cibles) {
+      i++;
+      if (go) go.textContent = lot ? `Annulation… ${i}/${cibles.length}` : 'Annulation…';
+      const r = rows.find(x => x.kind === cible.kind && String(x.id) === String(cible.id));
+      if (!_delivAnnulable(r)) { bilan.ecartees++; continue; }
+      // Pas habilité à annuler cette nature de vente : une DEMANDE part au super
+      // admin, avec le motif déjà saisi ici (pas de prompt() de plus).
+      if (!_delivAnnulDirect(r.kind)) { requestCommandeCancel(r.id, motif, lot); bilan.demandes++; continue; }
+      const out = await _delivAnnulerUneVente(r, par, motif);
+      if (!out.ok) { bilan.ecartees++; continue; }
+      bilan.annulees++;
+      if (out.dossierOk === true)  bilan.dossiers++;
+      if (out.dossierOk === false) bilan.serveurKO.push(r.ref);
+    }
+  } finally {
+    if (gardes) _delivRetablirRendus(gardes);
+  }
 
   _fin();
   closeDrawers();
   renderLivraisons();
   _cmdRenderBodySafe();
   try { updateDeliveryBadge(); } catch(e) {}
-  if (r.dossierId) { try { _refreshApresCloture(r.dossierId); } catch(e) {} }
-  showToast(`${r.ref} · ${r.client} — ${kind === 'reservation' ? 'réservation' : 'commande'} annulée`
-    + (d ? ', dossier de production abandonné' : ''), 'info');
+  cibles.forEach(c => { const r = rows.find(x => x.kind === c.kind && String(x.id) === String(c.id));
+    if (r && r.dossierId) { try { _refreshApresCloture(r.dossierId); } catch(e) {} } });
+
+  // Compte-rendu : ce qui est parti, ce qui ne l'est pas, et pourquoi.
+  const parts = [];
+  if (bilan.annulees) parts.push(_delivPluriel(bilan.annulees, 'vente') + ' annulée' + (bilan.annulees > 1 ? 's' : ''));
+  if (bilan.dossiers) parts.push(_delivPluriel(bilan.dossiers, 'dossier') + ' de production abandonné' + (bilan.dossiers > 1 ? 's' : ''));
+  if (bilan.demandes) parts.push(_delivPluriel(bilan.demandes, 'demande') + " d'annulation envoyée" + (bilan.demandes > 1 ? 's' : ''));
+  if (bilan.ecartees) parts.push(bilan.ecartees + ' écartée(s) — déjà traitée(s) ailleurs');
+  if (bilan.serveurKO.length)
+    parts.push('dossier non abandonné côté serveur pour ' + bilan.serveurKO.join(', ') + ' — à reprendre');
+  showToast(parts.length ? parts.join(' · ') : 'Rien à annuler',
+    bilan.serveurKO.length ? 'error' : (bilan.annulees || bilan.demandes ? 'info' : 'info'));
 }
 
 // Le cockpit Commandes n'est pas forcément monté (autre page ouverte).
@@ -23004,6 +23162,15 @@ function _delivSelBar(){
   // selon ce qu'on défait — un départ, ou une livraison déjà pointée.
   const aDefaire = sel.filter(r => r.livStatut === 'EN_LIVRAISON' || r.livStatut === 'LIVREE');
   const aLivree  = aDefaire.some(r => r.livStatut === 'LIVREE');
+  // Annuler les VENTES cochées — pas leur course. Le bouton ne s'affiche que
+  // pour les rôles commerciaux, et seulement s'il reste quelque chose à annuler :
+  // une sélection de courses déjà livrées ou déjà annulées n'a pas à le proposer.
+  // Il compte ce qui est VISIBLE sous le filtre courant, comme ce qu'il annulera.
+  const aAnnuler = _delivPeutAnnulerVente()
+    ? (function(){ const vues = new Set(_delivSortRows(_delivFilterRows(_delivBuildRows()))
+                                          .slice(0, _delivLimit).map(_delivSelKey));
+                   return sel.filter(r => vues.has(_delivSelKey(r)) && _delivAnnulable(r)); })()
+    : [];
   return `<div class="deliv-selbar">
       <span class="deliv-selbar-n">${_delivSel.size} course${_delivSel.size > 1 ? 's' : ''} cochée${_delivSel.size > 1 ? 's' : ''}</span>
       <div class="deliv-selbar-act">
@@ -23015,6 +23182,9 @@ function _delivSelBar(){
         <button class="deliv-fiche-btn" onclick="openFicheCoursier()">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
           Fiche coursier</button>
+        ${aAnnuler.length ? `<button class="pcok-iconbtn" style="background:#dc2626;border-color:#dc2626;color:#fff"
+          title="${_pcokEsc('Le client annule : les ventes cochées passent « Annulée », le stock est restitué, leurs dossiers de production sont abandonnés et les courses sortent des échéances')}"
+          onclick="openDelivAnnulSelection()">Annuler ${_delivPluriel(aAnnuler.length, _delivMotVente(aAnnuler))}</button>` : ''}
       </div>
     </div>`;
 }
