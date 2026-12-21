@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '268 · 2026-12-18';
+const APP_VERSION = '270 · 2026-12-21';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -9710,15 +9710,21 @@ function submitCommandeModif() {
 }
 
 // Demande d'annulation (commercial)
-function requestCommandeCancel(id) {
+function requestCommandeCancel(id, motifPre) {
   const c = commandes.find(x => String(x.id) === String(id));
   if (!c || c.status !== 'pending') return;
-  const reason = prompt(`Demander l'annulation de la commande de ${c.clientName} ?\nMotif (visible par l'admin) :`, '');
-  if (reason === null) return;
+  // Motif déjà saisi par l'appelant (chemin Livraisons, qui passe par un modal) :
+  // on ne le redemande pas. Un prompt() de plus, c'est une écriture de plus qui
+  // peut être abandonnée en silence si le navigateur a coupé ses boîtes de dialogue.
+  let reason = motifPre;
+  if (reason == null) {
+    reason = prompt(`Demander l'annulation de la commande de ${c.clientName} ?\nMotif (visible par l'admin) :`, '');
+    if (reason === null) return;
+  }
   const mod = {
     id: 'M_' + Date.now(), commandeId: String(c.id), timestamp: new Date().toISOString(),
     auteur: currentUser?.username || '', auteurLabel: currentUser?.label || currentUser?.username || 'Commercial',
-    type: 'cancel', changes: {}, reason: reason.trim(), statut: 'pending'
+    type: 'cancel', changes: {}, reason: String(reason).trim(), statut: 'pending'
   };
   commandeMods = commandeMods.filter(m => !(String(m.commandeId) === String(c.id) && m.statut === 'pending'));
   commandeMods.unshift(mod);
@@ -22774,6 +22780,218 @@ function delivMarkRetour(kind, id, statut){
   closeDrawers(); renderLivraisons(); _cmdRenderBodySafe();
 }
 
+// ══ ANNULER LA VENTE DEPUIS LA PAGE LIVRAISONS ══════════════════════
+// « Annulée (A) » du tiroir ne dit que l'ISSUE DE LA COURSE : la vente, elle, reste
+// due — c'est volontaire (une course rentrée sans avoir été remise reste une
+// créance à l'écran, cf. delivMarkRetour). Mais quand le client annule pour de
+// bon, il fallait quitter Livraisons, retrouver la commande dans son cockpit et
+// l'annuler là-bas. Ce bouton fait le geste COMPLET depuis la course :
+//   • la vente passe « Annulée » — statut, Google Sheets, Airtable, cockpit
+//     Commandes, calendrier, badges — et le stock des articles en catalogue est
+//     restitué (_applyCommandeCancel, le même chemin que la page Commandes) ;
+//   • le dossier de production est ABANDONNÉ côté serveur (col Annulation, source
+//     COMMANDE) : ses tâches ouvertes quittent les postes d'atelier et son
+//     avancement se fige là où l'annulation l'a trouvé ;
+//   • la course sort des échéances (_collectDeliveries écarte les ventes
+//     annulées), et si elle était déjà PARTIE elle est pointée « annulée en
+//     route » pour que la fiche coursier et le journal des trajets disent ce
+//     qu'elle est devenue au lieu de la laisser en livraison pour toujours ;
+//   • notification, journal d'activité et JournalAcces portent la trace.
+// ⚠️ AUCUN prompt() dans ce chemin. Le 18/12/2026, une boîte de dialogue refusée
+// par le navigateur a fait abandonner des écritures de livraison EN SILENCE :
+// tout passe par le modal `delivAnnulModal`.
+let pendingDelivAnnul = null;
+
+// Qui VOIT le bouton : les rôles qui portent le commercial. L'atelier, le coursier
+// et la finition pointent des courses, ils n'annulent pas des ventes.
+function _delivPeutAnnulerVente(){ return _DELIV_MONEY_ROLES.includes(currentUser?.role); }
+
+// Qui annule SANS validation. Commande : le super admin seul, même règle que
+// cancelCommande — les autres ouvrent une DEMANDE que le super admin valide dans
+// le cockpit Commandes. Réservation : les mêmes rôles que la page Réservations,
+// qui leur donne déjà ce droit ; refuser ici serait un droit de moins pour le
+// même geste, au même compte.
+function _delivAnnulDirect(kind){ return kind === 'reservation' ? true : isSuperAdmin(); }
+
+function openDelivAnnulVente(kind, id){
+  if (!_delivPeutAnnulerVente()) { showToast('Annuler une vente est réservé aux rôles commerciaux', 'error'); return; }
+  const r = _delivBuildRows().find(x => x.kind === kind && String(x.id) === String(id));
+  if (!r) { showToast('Course introuvable : la liste a changé, rouvrez la page Livraisons', 'error'); return; }
+  const quoi = kind === 'reservation' ? 'réservation' : 'commande';
+  if (r.status === 'cancelled') { showToast('Cette ' + quoi + ' est déjà annulée', 'info'); return; }
+  // Vente finalisée = vente encaissée en caisse. On ne la « dévend » pas d'un
+  // bouton de livraison : c'est un remboursement ou un avoir, et ça se passe
+  // à la caisse. Dit explicitement plutôt que refusé en silence.
+  if (r.status === 'completed') {
+    showToast('Vente déjà finalisée : le remboursement ou l\'avoir se fait en caisse, pas ici', 'error');
+    return;
+  }
+  const direct = _delivAnnulDirect(kind);
+  pendingDelivAnnul = { kind: String(kind), id: String(id), direct };
+  // Le tiroir de la course passe DEVANT les modals (z-index 1201 contre 500) :
+  // laissé ouvert, il recouvrirait la confirmation. Même geste que les autres
+  // actions du tiroir qui ouvrent une fenêtre (édition de date, annulation
+  // depuis le cockpit) — on ferme le tiroir, puis on demande.
+  closeDrawers();
+
+  const ctx = document.getElementById('delivAnnulContext');
+  if (ctx) ctx.innerHTML = `${_pcokEsc(r.ref)} · ${_pcokEsc(r.client)}
+    <span style="display:block;font-weight:400;font-size:11.5px;margin-top:2px">${(r.items || []).length} article(s) · ${fmt(r.total)} · ${r.mode === 'livraison' ? 'Livraison' : 'Retrait boutique'}</span>`;
+
+  // Ce qui doit être dit AVANT le clic : l'article déjà remis, l'argent déjà
+  // encaissé, la course déjà partie. Aucun des trois ne BLOQUE l'annulation —
+  // ils changent ce qu'il reste à faire après, et l'utilisateur doit le savoir
+  // pendant qu'il peut encore reculer.
+  const encaisse = Math.max(0, (Number(r.total) || 0) - _delivReste(r));
+  const al = [];
+  if (r.livStatut === 'LIVREE')
+    al.push('Course pointée <b>livrée</b> : l\'article est déjà chez le client. L\'annulation ne le fait pas revenir — la reprise est à organiser.');
+  if (r.livStatut === 'EN_LIVRAISON')
+    al.push('Course <b>partie en livraison</b>' + (r.livEtat && r.livEtat.coursier ? ' avec ' + _pcokEsc(r.livEtat.coursier) : '')
+      + ' : prévenez le coursier, elle sera pointée « annulée en route ».');
+  if (encaisse > 0)
+    al.push('<b>' + fmt(encaisse) + ' déjà encaissés</b> restent au journal : le remboursement ou l\'avoir se passe en caisse, l\'annulation ne les efface pas.');
+  const warn = document.getElementById('delivAnnulWarn');
+  if (warn) {
+    warn.innerHTML = al.map(t => '<div>' + t + '</div>').join('');
+    warn.style.display = al.length ? '' : 'none';
+  }
+
+  // Ce que le bouton va faire, chiffré quand ça peut l'être. On compte TOUTES
+  // les tâches du dossier, pas seulement les ouvertes : l'annulation d'une vente
+  // passe par _deleteTachesForDossier, qui vide le dossier (terminées comprises).
+  // Annoncer les seules tâches ouvertes promettrait moins que ce qui se passe.
+  const nTaches = r.dossierId
+    ? (Array.isArray(taches) ? taches : []).filter(t => t.dossierId === r.dossierId).length
+    : 0;
+  const eff = document.getElementById('delivAnnulEffets');
+  if (eff) eff.innerHTML = direct
+    ? [
+        (kind === 'reservation' ? 'La réservation' : 'La commande') + ' passe « Annulée » dans tout le POS — cockpit, calendrier, Google Sheets.',
+        'Le stock des articles en catalogue est restitué.',
+        r.dossierId
+          ? ('Le dossier de production est abandonné' + (nTaches
+              ? ' et ses ' + nTaches + ' tâche(s) quittent les postes d\'atelier.'
+              : ', aucune tâche à retirer.'))
+          : 'Aucun dossier de production lié à cette vente.',
+        'La course sort des échéances de livraison.',
+      ].map(t => '<div style="display:flex;gap:6px"><span style="color:var(--color-danger)">•</span><span>' + t + '</span></div>').join('')
+    : '<div>Votre compte n\'annule pas une commande directement : la demande part au super administrateur, qui la valide dans le cockpit Commandes. <b>Rien n\'est modifié tant qu\'il ne l\'a pas validée.</b></div>';
+
+  const titre = document.getElementById('delivAnnulTitre');
+  if (titre) titre.textContent = direct ? ('Annuler la ' + quoi) : 'Demander l\'annulation';
+  const go = document.getElementById('delivAnnulGo');
+  if (go) { go.textContent = direct ? ('Annuler la ' + quoi) : 'Envoyer la demande'; go.disabled = false; }
+  const mot = document.getElementById('delivAnnulMotif');
+  if (mot) mot.value = '';
+
+  openModal('delivAnnulModal');
+}
+
+async function confirmDelivAnnulVente(){
+  if (!pendingDelivAnnul) return;
+  const { kind, id, direct } = pendingDelivAnnul;
+  const motif = (document.getElementById('delivAnnulMotif')?.value || '').trim().slice(0, 500);
+  const go    = document.getElementById('delivAnnulGo');
+  const _fin  = () => { closeModal('delivAnnulModal'); pendingDelivAnnul = null; };
+
+  // La liste a pu changer sous nos pieds (rechargement, autre poste) : on
+  // re-cherche la course au lieu de faire confiance à ce qui était à l'écran.
+  const r = _delivBuildRows().find(x => x.kind === kind && String(x.id) === String(id));
+  if (!r || r.status !== 'pending') {
+    showToast('Vente déjà annulée ou finalisée ailleurs — rien n\'a été écrit', 'error');
+    _fin(); closeDrawers(); renderLivraisons(); return;
+  }
+
+  // Pas habilité à annuler : on envoie une DEMANDE, avec le motif déjà saisi ici.
+  if (!direct) {
+    _fin(); closeDrawers();
+    requestCommandeCancel(id, motif);
+    return;
+  }
+
+  const par = currentUser?.label || currentUser?.username || 'admin';
+  if (go) { go.disabled = true; go.textContent = 'Annulation…'; }
+
+  // 1) LA VENTE. Même chemin que la page Commandes / l'abandon de dossier :
+  // stock restitué, statut « Annulée », synchro Sheets + Airtable, notification.
+  if (kind === 'commande') {
+    const c = (Array.isArray(commandes) ? commandes : []).find(x => String(x.id) === String(id));
+    if (!c || c.status !== 'pending') {
+      showToast('Commande introuvable ou déjà traitée', 'error'); _fin(); renderLivraisons(); return;
+    }
+    _applyCommandeCancel(c);
+  } else {
+    const res = (Array.isArray(reservations) ? reservations : []).find(x => String(x.id) === String(id));
+    if (!res || res.status !== 'pending') {
+      showToast('Réservation introuvable ou déjà traitée', 'error'); _fin(); renderLivraisons(); return;
+    }
+    // Même traitement que cancelReservation, sans sa confirmation : l'utilisateur
+    // vient de confirmer dans le modal, on ne lui redemande pas.
+    (Array.isArray(res.items) ? res.items : []).forEach(item => {
+      if (item.custom) return;
+      const prod = products.find(pr => pr.name === item.name);
+      if (prod) prod.stock = (prod.stock || 0) + (Number(item.qty) || 0);
+    });
+    res.status = 'cancelled';
+    saveData();
+    try { renderProducts(); renderStockTable(); renderReservations(); updateResBadge(); } catch(e) {}
+    try { syncReservationCompleteToSheets(res); } catch(e) {}
+    _addNotification({
+      dossierId:     res.dossierId || '',
+      numeroDossier: `RES-${String(res.id).padStart(3,'0')}`,
+      etapeCode:     'ANNULE',
+      etapeLabel:    'Réservation annulée',
+      operateur:     par,
+      message:       `Réservation #${res.id} annulée depuis Livraisons — ${res.clientName}${motif ? ' : ' + motif : ''}`
+    });
+    logActivity('RESERVATION_CANCEL', `RES #${res.id} — ${res.clientName || 'client'}${motif ? ' : ' + motif : ''}`);
+    _deleteTachesForDossier(res.dossierId);
+  }
+
+  // 2) LE DOSSIER DE PRODUCTION. Sans ce marqueur, l'atelier continuerait
+  // d'afficher le dossier et ses étapes alors que la vente n'existe plus.
+  // Source COMMANDE : la vente a été annulée, la production n'a plus d'objet.
+  const d = r.dossierId ? _dossierParId(r.dossierId) : null;
+  if (d && !_dossierAnnule(d)) {
+    const mk = { on:true, par, le:new Date().toISOString(), motif, source:'COMMANDE' };
+    if (APPS_SCRIPT_URL) {
+      const rep = await apiCall({ action:'annulerDossier', id:r.dossierId, par, motif, source:'COMMANDE' }).catch(() => null);
+      d.annulation = (rep && rep.ok && rep.annulation) ? rep.annulation : mk;
+      if (!rep || !rep.ok)
+        showToast('Dossier de production : abandon noté en local, le serveur n\'a pas répondu', 'error');
+    } else {
+      d.annulation = mk;
+    }
+    // Filet local : l'annulation de la vente a déjà vidé le dossier de ses tâches
+    // (_deleteTachesForDossier). Mais celui-ci REMET TOUT si le serveur refuse,
+    // et un dossier abandonné ne doit pas récupérer des tâches ouvertes sur les
+    // postes d'atelier. On repasse donc derrière, sur le seul critère que le
+    // serveur applique aussi à l'abandon (_supprimerTachesOuvertes_).
+    const avant = taches.length;
+    taches = taches.filter(t => !(t.dossierId === r.dossierId && t.statut !== 'TERMINE'));
+    if (taches.length !== avant) saveTaches();
+  }
+
+  // 3) LA COURSE. La ligne quitte déjà les échéances par le statut
+  // (_collectDeliveries écarte les ventes annulées) ; on écrit l'état seulement
+  // sur une course PARTIE, pour que le journal des trajets et la fiche coursier
+  // disent ce qu'elle est devenue. Une course déjà pointée LIVREE garde son
+  // état : elle a bel et bien été remise, l'annulation ne réécrit pas l'histoire.
+  if (r.livStatut === 'EN_LIVRAISON')
+    _livSetEtat(kind, id, 'ANNULEE', { ref:r.ref, client:r.client, note: motif || 'Vente annulée' });
+  _delivSel.delete(_delivSelKey(r));
+
+  _fin();
+  closeDrawers();
+  renderLivraisons();
+  _cmdRenderBodySafe();
+  try { updateDeliveryBadge(); } catch(e) {}
+  if (r.dossierId) { try { _refreshApresCloture(r.dossierId); } catch(e) {} }
+  showToast(`${r.ref} · ${r.client} — ${kind === 'reservation' ? 'réservation' : 'commande'} annulée`
+    + (d ? ', dossier de production abandonné' : ''), 'info');
+}
+
 // Le cockpit Commandes n'est pas forcément monté (autre page ouverte).
 function _cmdRenderBodySafe(){ try { if (document.getElementById('cmdCockpitBody')) _cmdRenderBody(); } catch(e) {} }
 
@@ -24292,7 +24510,20 @@ function _delivDrawerActions(r) {
       <button class="pcok-btn" onclick="delivMarkRetour('${r.kind}','${r.id}','RETOUR')">Retour (R)</button>
       <button class="pcok-btn" onclick="delivMarkRetour('${r.kind}','${r.id}','ANNULEE')">Annulée (A)</button>
     </div>` : '';
-  return `<div class="pcok-drawer-actions pcok-drawer-actions--wrap">${btns.join('')}</div>${retour}`;
+  // ANNULER LA VENTE — pas la course. Dernier bloc, détaché et en rouge : ce
+  // n'est pas un pointage de livraison de plus, c'est le geste qui défait la
+  // commande dans tout le POS (cf. openDelivAnnulVente). Absent sur une vente
+  // déjà finalisée ou déjà annulée : il n'y a plus rien à annuler.
+  const annul = (r.status === 'pending' && _delivPeutAnnulerVente()) ? `<div class="pcok-drawer-actions pcok-drawer-actions--wrap" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--color-border)">
+      <button class="pcok-btn" style="color:#dc2626;border-color:#fecaca"
+        title="${_delivAnnulDirect(r.kind)
+          ? _pcokEsc('Le client annule : la vente passe « Annulée », le stock est restitué, le dossier de production est abandonné et la course sort des échéances')
+          : _pcokEsc("Votre compte n'annule pas une vente directement : la demande part au super administrateur")}"
+        onclick="openDelivAnnulVente('${r.kind}','${r.id}')">${_delivAnnulDirect(r.kind)
+          ? (isCmd ? 'Annuler la commande' : 'Annuler la réservation')
+          : "Demander l'annulation"}</button>
+    </div>` : '';
+  return `<div class="pcok-drawer-actions pcok-drawer-actions--wrap">${btns.join('')}</div>${retour}${annul}`;
 }
 
 // Libellés d'étape pour le papier : la frise écran abrège PRODUCTION en

@@ -4412,7 +4412,7 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
 
 <div id="toast-container"></div>
 
-<script src="./app.js?v=20261218-livre-sans-encaissement"></script>
+<script src="./app.js?v=20261221-annuler-vente-livraison"></script>
 
 <!-- Apps Script code: voir Code.gs -->
 
@@ -4514,6 +4514,31 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
       <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:20px">
         <button class="btn-logout" onclick="closeModal('annulDossierModal')">Retour</button>
         <button class="btn-login" style="width:auto;padding:12px 20px;margin-top:0;background:var(--color-danger)" onclick="confirmAnnulDossier()">Annuler le dossier</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL ANNULATION D'UNE VENTE DEPUIS LA PAGE LIVRAISONS -->
+  <!-- « Annulée (A) » du tiroir ne dit que l'issue de la COURSE. Ce modal-ci
+       annule la VENTE : statut, stock, dossier de production, échéances. -->
+  <div class="modal-overlay" id="delivAnnulModal">
+    <div class="modal">
+      <div class="modal-title">
+        <span id="delivAnnulTitre">Annuler la commande</span>
+        <button class="modal-close" onclick="closeModal('delivAnnulModal')">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="delivAnnulContext" style="padding:10px 12px;background:var(--color-danger-bg);border-radius:8px;margin-bottom:14px;font-size:13px;color:var(--color-danger);font-weight:600"></div>
+      <div id="delivAnnulWarn" style="display:none;padding:9px 11px;background:var(--color-warning-bg);border-radius:8px;font-size:12px;color:#92400e;line-height:1.5;margin-bottom:14px"></div>
+      <div class="form-group">
+        <label>Motif <span style="font-weight:400;text-transform:none">(optionnel)</span></label>
+        <input type="text" id="delivAnnulMotif" maxlength="500" placeholder="Client s'est rétracté, doublon, erreur de saisie…">
+      </div>
+      <div id="delivAnnulEffets" style="padding:9px 11px;background:var(--color-bg);border:1px solid var(--color-border);border-radius:8px;font-size:12px;color:var(--color-text-secondary);line-height:1.55"></div>
+      <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:20px">
+        <button class="btn-logout" onclick="closeModal('delivAnnulModal')">Retour</button>
+        <button class="btn-login" id="delivAnnulGo" style="width:auto;padding:12px 20px;margin-top:0;background:var(--color-danger)" onclick="confirmDelivAnnulVente()">Annuler la commande</button>
       </div>
     </div>
   </div>
