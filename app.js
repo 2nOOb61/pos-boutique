@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '272 · 2026-12-22';
+const APP_VERSION = '273 · 2026-12-22';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -35400,6 +35400,12 @@ let _smPrio         = '';      // '' = toutes | P1 | P2 | P3 | DORMANT | VERIF
 let _smEtat         = 'tous';  // tous | arempl | encours | bloques | complets
 let _smSearch       = '';
 let _smCommercial    = '';
+// Filtre par date. Il porte sur l'ÉCHÉANCE : c'est la seule date que la page
+// affiche, et celle dont toute la priorité est tirée. Un dossier SANS échéance ne
+// peut pas être rangé dans une plage — il sort du filtre, et la ligne de compte le
+// DIT au lieu de le taire : c'est précisément ce que le classeur appelait
+// « à vérifier », et un dossier qui disparaît sans un mot est un dossier oublié.
+let _smDate = { mode:'', du:'', au:'' };  // '' | retard | auj | demain | sem7 | sansdate | plage
 let _smEditId       = null;    // dossier ouvert dans le modal
 
 // Les HUIT motifs de la liste déroulante de la colonne Blocage du classeur
@@ -35653,6 +35659,51 @@ function _smRows(){
 }
 
 // ── Filtres ────────────────────────────────────────────────────────────────
+// Date LOCALE. `_smAujourdhui()` passe par toISOString(), donc par UTC : à
+// Antananarivo (UTC+3) il rend la veille jusqu'à 3 h du matin. Pour une borne de
+// filtre ce décalage ferait tomber toute une journée de dossiers hors de la feuille.
+function _smIsoLocal(d){
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+       + '-' + String(d.getDate()).padStart(2, '0');
+}
+// Les raccourcis se lisent sur `r.jours` (déjà calculé en heure locale par
+// `_daysUntil`), la plage libre sur `r.ech` qui est de l'ISO : la comparaison de
+// chaînes y est exacte, et ne redéclenche aucun fuseau.
+function _smMatchDate(r, mode, du, au){
+  if (mode === undefined){ mode = _smDate.mode; du = _smDate.du; au = _smDate.au; }
+  switch (mode){
+    case 'retard':   return r.jours != null && r.jours < 0;
+    case 'auj':      return r.jours === 0;
+    case 'demain':   return r.jours === 1;
+    case 'sem7':     return r.jours != null && r.jours >= 0 && r.jours <= 7;
+    case 'sansdate': return !r.ech;
+    case 'plage':
+      if (!r.ech) return false;
+      if (du && r.ech < du) return false;
+      if (au && r.ech > au) return false;
+      return true;
+    default:         return true;
+  }
+}
+// Ce que le filtre de date dit en toutes lettres — repris tel quel sous le tableau
+// ET en tête de l'impression : une feuille filtrée qui ne dit pas sa période se
+// confond avec la liste entière, et c'est elle qui part à l'atelier.
+function _smDateLabel(){
+  const fr = iso => { const p = String(iso).split('-'); return p.length === 3 ? p[2] + '/' + p[1] + '/' + p[0] : String(iso); };
+  switch (_smDate.mode){
+    case 'retard':   return 'échéance dépassée';
+    case 'auj':      return 'échéance aujourd\u2019hui';
+    case 'demain':   return 'échéance demain';
+    case 'sem7':     return 'échéance dans les 7 jours';
+    case 'sansdate': return 'sans échéance';
+    case 'plage':
+      if (_smDate.du && _smDate.au) return 'échéance du ' + fr(_smDate.du) + ' au ' + fr(_smDate.au);
+      if (_smDate.du)               return 'échéance à partir du ' + fr(_smDate.du);
+      if (_smDate.au)               return 'échéance jusqu\u2019au ' + fr(_smDate.au);
+      return '';
+    default: return '';
+  }
+}
 function _smMatchEtat(r){
   if (_smEtat === 'tous')     return true;
   if (_smEtat === 'arempl')   return r.vide;
@@ -35673,7 +35724,7 @@ function _smFiltrer(rows){
   return rows.filter(r =>
     (!_smPrio || r.prio === _smPrio) &&
     (!_smCommercial || r.commercial === _smCommercial) &&
-    _smMatchEtat(r) && _smMatchRecherche(r));
+    _smMatchDate(r) && _smMatchEtat(r) && _smMatchRecherche(r));
 }
 
 // ── Rendu ──────────────────────────────────────────────────────────────────
@@ -35767,6 +35818,15 @@ function _smFiltresHtml(rows){
     `<button type="button" class="sm-chip${_smPrio === code ? ' sm-chip--on' : ''}" onclick="smSetPrio('${code}')">${label}<span class="sm-chip-n">${n}</span></button>`;
   const etat = (code, label) =>
     `<button type="button" class="sm-chip${_smEtat === code ? ' sm-chip--on' : ''}" onclick="smSetEtat('${code}')">${label}</button>`;
+  const jourFr = n0 => { const d = new Date(); d.setDate(d.getDate() + n0); return d.toLocaleDateString('fr-FR'); };
+  const plage  = { du:(_smDate.mode === 'plage' ? _smDate.du : ''), au:(_smDate.mode === 'plage' ? _smDate.au : '') };
+  // Chaque pastille porte SON compte, calculé sans toucher au filtre courant :
+  // on voit avant de cliquer s'il y a quelque chose derrière.
+  const dchip = (mode, label, hint) =>
+    `<button type="button" class="sm-chip${_smDate.mode === mode ? ' sm-chip--on' : ''}"`
+    + (hint ? ` title="${_smEsc(hint)}"` : '')
+    + ` onclick="smSetDate('${mode}')">${label}`
+    + `<span class="sm-chip-n">${rows.filter(r => _smMatchDate(r, mode, '', '')).length}</span></button>`;
   return `<div class="sm-bar">
     <div class="sm-chips">
       ${chip('', 'Toutes', rows.length)}
@@ -35783,6 +35843,23 @@ function _smFiltresHtml(rows){
         <option value="">Tous les commerciaux</option>
         ${commerciaux.map(c => `<option value="${_smEsc(c)}"${_smCommercial === c ? ' selected' : ''}>${_smEsc(c)}</option>`).join('')}
       </select>
+    </div>
+    <div class="sm-chips sm-chips--date">
+      <span class="sm-chips-lab">Échéance</span>
+      ${dchip('', 'Toutes')}
+      ${dchip('retard', 'En retard', 'Échéance déjà dépassée')}
+      ${dchip('auj', 'Aujourd\u2019hui', 'Échéance au ' + jourFr(0))}
+      ${dchip('demain', 'Demain', 'Échéance au ' + jourFr(1))}
+      ${dchip('sem7', '7 jours', 'Échéance d\u2019ici au ' + jourFr(7) + ', aujourd\u2019hui compris')}
+      ${dchip('sansdate', 'Sans date', 'Aucune échéance au dossier : à vérifier')}
+      <span class="sm-plage">
+        <label class="sm-plage-l">Du <input type="date" class="sm-date" value="${plage.du}"
+               onchange="smSetPlage('du', this.value)"></label>
+        <label class="sm-plage-l">Au <input type="date" class="sm-date" value="${plage.au}"
+               onchange="smSetPlage('au', this.value)"></label>
+        ${_smDate.mode ? `<button type="button" class="sm-plage-x" title="Retirer le filtre de date"
+               onclick="smSetDate('')">Retirer</button>` : ''}
+      </span>
     </div>
   </div>`;
 }
@@ -35836,10 +35913,16 @@ function renderSuiviManuel(){
       </table></div>`
     : `<div class="sm-empty"><div class="sm-empty-ic">🔍</div>
        <p class="sm-empty-t">Aucun dossier ne correspond au filtre</p>
-       <p class="sm-empty-s">${toutes.length} dossier${toutes.length>1?'s':''} au total — élargissez la recherche.</p></div>`;
+       <p class="sm-empty-s">${toutes.length} dossier${toutes.length>1?'s':''} au total${_smDateLabel() ? ' — filtre de date actif : ' + _smEsc(_smDateLabel()) : ''} — élargissez la recherche.</p></div>`;
 
+  const labDate = _smDateLabel();
+  // Un filtre de date écarte en silence les dossiers sans échéance. On le dit.
+  const sansEch = (labDate && _smDate.mode !== 'sansdate') ? toutes.filter(r => !r.ech).length : 0;
   host.innerHTML = _smKpisHtml(toutes) + _smFiltresHtml(toutes)
-    + `<div class="sm-count">${rows.length} ligne${rows.length>1?'s':''} affichée${rows.length>1?'s':''} sur ${toutes.length}</div>`
+    + `<div class="sm-count">${rows.length} ligne${rows.length>1?'s':''} affichée${rows.length>1?'s':''} sur ${toutes.length}`
+      + (labDate ? ` &middot; <b class="sm-count-f">${_smEsc(labDate)}</b>` : '')
+      + (sansEch ? ` &middot; ${sansEch} dossier${sansEch>1?'s':''} sans échéance, hors de ce filtre` : '')
+      + `</div>`
     + corps;
 }
 
@@ -35860,6 +35943,18 @@ async function smActualiser(){
 function smSetPrio(c){ _smPrio = c; renderSuiviManuel(); }
 function smSetEtat(c){ _smEtat = c; renderSuiviManuel(); }
 function smSetCommercial(c){ _smCommercial = c; renderSuiviManuel(); }
+// Recliquer la pastille active la retire : pas de filtre sans issue.
+function smSetDate(mode){
+  _smDate = { mode:(_smDate.mode === mode ? '' : mode), du:'', au:'' };
+  renderSuiviManuel();
+}
+function smSetPlage(bout, v){
+  const base = (_smDate.mode === 'plage') ? _smDate : { du:'', au:'' };
+  const du = (bout === 'du') ? v : base.du;
+  const au = (bout === 'au') ? v : base.au;
+  _smDate = (du || au) ? { mode:'plage', du, au } : { mode:'', du:'', au:'' };
+  renderSuiviManuel();
+}
 function smSetSearch(v){
   _smSearch = v;
   renderSuiviManuel();
@@ -36116,7 +36211,7 @@ function _smPrintHtml(rows, vierge){
     .foot{margin-top:8px;font-size:7pt;color:#78716c}
   </style>
   <h1>Suivi manuel des dossiers — FOREVER MG</h1>
-  <p class="sub">${rows.length} dossier${rows.length>1?'s':''} · édité le ${new Date().toLocaleDateString('fr-FR')} à ${new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}${vierge ? ' · feuille vierge, à remplir à la main' : ' · saisies du POS reprises, pointillés = reste à remplir'}</p>
+  <p class="sub">${rows.length} dossier${rows.length>1?'s':''}${_smDateLabel() ? ' · ' + _smEsc(_smDateLabel()) : ''} · édité le ${new Date().toLocaleDateString('fr-FR')} à ${new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}${vierge ? ' · feuille vierge, à remplir à la main' : ' · saisies du POS reprises, pointillés = reste à remplir'}</p>
   <table>
     <colgroup>
       <col style="width:14mm"><col style="width:26mm"><col style="width:40mm"><col style="width:20mm">
@@ -36255,6 +36350,20 @@ function _smInjectStyle(){
   .sm-search{min-width:230px}
   .sm-search:focus,.sm-select:focus{outline:none;border-color:#1a4a3a;box-shadow:0 0 0 3px rgba(26,74,58,.12)}
   .sm-count{font-size:12px;color:var(--color-text-muted,#a8a29e);margin:0 0 8px 2px}
+  .sm-count-f{color:#1a4a3a;font-weight:600}
+  .sm-chips--date{flex-basis:100%;align-items:center;gap:6px 8px;padding-top:9px;
+    border-top:1px solid var(--color-border,#e5e3df)}
+  .sm-chips-lab{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;
+    color:var(--color-text-muted,#a8a29e);margin-right:2px}
+  .sm-plage{display:inline-flex;align-items:center;gap:8px;margin-left:6px;flex-wrap:wrap}
+  .sm-plage-l{display:inline-flex;align-items:center;gap:5px;font-size:12px;
+    color:var(--color-text-secondary,#78716c)}
+  .sm-date{padding:5px 8px;border:1px solid var(--color-border,#e5e3df);border-radius:8px;
+    font-family:inherit;font-size:12px;color:var(--color-text-primary,#1c1917);background:#fff}
+  .sm-date:focus{outline:none;border-color:#1a4a3a;box-shadow:0 0 0 3px rgba(26,74,58,.12)}
+  .sm-plage-x{padding:5px 10px;border:1px solid var(--color-border,#e5e3df);border-radius:99px;
+    background:#fff;font-family:inherit;font-size:12px;color:#b45309;cursor:pointer}
+  .sm-plage-x:hover{background:#fdf0e8;border-color:#e8834a}
 
   .sm-tablewrap{overflow-x:auto;border:1px solid var(--color-border,#e5e3df);border-radius:14px;background:#fff}
   table.sm-table{width:100%;border-collapse:collapse;font-size:12.5px;min-width:1500px}
@@ -36350,6 +36459,8 @@ function _smInjectStyle(){
   @media (max-width:1100px){
     .sm-kpis{grid-template-columns:repeat(2,1fr)}
     .sm-tools{margin-left:0;width:100%}
+    .sm-plage{margin-left:0;width:100%}
+    .sm-date{flex:1;min-width:0}
     .sm-search{flex:1;min-width:0}
     #smModal .modal{width:95vw}
     .sm-grid{grid-template-columns:1fr}
