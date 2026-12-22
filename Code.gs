@@ -19,7 +19,7 @@ const SHEET_ID = '1Lsf_OhhuKYlSE3S_OpJwzUEy78LBdFDj_1dmYuT70eo'; // ← votre ID
 //
 // La partie après le point médian décrit le dernier changement : elle sert à
 // l'humain qui lit la réponse, le numéro seul sert à la comparaison.
-const SERVER_VERSION = "14 · 2026-12-18 · pointer livré n'encaisse plus, le reste dû est inscrit sur la course";
+const SERVER_VERSION = "16 · 2026-12-22 · suivi manuel : la fiche remplie à la main vit dans le POS (dates en texte)";
 
 // Feuilles existantes POS
 const SHEET_PRODUCTS     = 'Produits';
@@ -84,6 +84,23 @@ const SHEET_FINITIONS   = 'Finitions';
 const FINITION_HEADERS_ = ['ID','DossierId','TacheId','NumeroDossier','Client','Produit',
   'Variante','QtteCommandee','QtteProduite','Responsable','DateFinition','HeureDebut',
   'HeureFin','Consommables','Remarques','SavedBy','SavedAt','Attachments_JSON'];
+
+// ── SUIVI MANUEL : la fiche papier de l'atelier, tenue dans le POS ──────────
+// Le classeur « Suivi des commandes par commercial » sort des colonnes « à remplir
+// à la main » : qui a reçu le FICHIER PAO (date, heure, par, visa), la case de
+// suivi, les achats à faire, le blocage, et la réception du DOSSIER papier.
+// Ces mains-là ne passaient par aucun système : la feuille imprimée était la seule
+// trace, et elle restait sur un bureau. Une ligne par dossier (ID = 'SM_' + dossierId),
+// upsert — on écrase, on n'empile pas : c'est l'état courant de la fiche.
+// `Blocage` porte UN des huit motifs de la liste déroulante du classeur (colonne I),
+// `BlocageDetail` la précision libre : un motif choisi se compte, un texte libre non.
+const SHEET_SUIVI_MANUEL   = 'SuiviManuel';
+const SUIVI_MANUEL_HEADERS_ = ['ID','DossierId','NumeroDossier','Client',
+  'PaoRecuLe','PaoHeure','PaoPar','PaoVisa',
+  'SuiviCoche','SuiviLe','SuiviPar',
+  'Achats_JSON','Blocage','BlocageDetail',
+  'DosRecuLe','DosHeure','DosPar','DosVisa',
+  'Remarques','SavedBy','SavedAt'];
 
 // ── Audit : enregistrement des actions critiques ───────────
 function _logAction_(action, user, detail) {
@@ -508,6 +525,8 @@ function doPost(e) {
     else if (action === 'getBats')           result = handleGetBats(data);
     else if (action === 'saveFinition')      result = handleSaveFinition(data);
     else if (action === 'getFinition')       result = handleGetFinition(data);
+    else if (action === 'saveSuiviManuel')   result = handleSaveSuiviManuel(data);
+    else if (action === 'getSuiviManuel')    result = handleGetSuiviManuel(data);
     else if (action === 'addArretCaisse')    result = handleAddArretCaisse(data);
     else if (action === 'getArretsCaisse')   result = handleGetArretsCaisse(data);
     else if (action === 'logActivity')       result = handleLogActivity(data);
@@ -614,6 +633,8 @@ function doGet(e) {
       else if (action === 'addBat')            result = handleAddBat(data);
       else if (action === 'saveFinition')      result = handleSaveFinition(data);
       else if (action === 'getFinition')       result = handleGetFinition(data);
+      else if (action === 'saveSuiviManuel')   result = handleSaveSuiviManuel(data);
+      else if (action === 'getSuiviManuel')    result = handleGetSuiviManuel(data);
       else if (action === 'addArretCaisse')    result = handleAddArretCaisse(data);
       else if (action === 'updateDossier')     result = handleUpdateDossier(data);
       else if (action === 'cloturerDossier')   result = handleCloturerDossier(data);
@@ -682,6 +703,7 @@ function doGet(e) {
     if (action === 'getLivraisonsJournal') return jsonResp(handleGetLivraisonsJournal(e.parameter));
     if (action === 'getBats')          return jsonResp(handleGetBats(e.parameter));
     if (action === 'getFinition')      return jsonResp(handleGetFinition(e.parameter));
+    if (action === 'getSuiviManuel')  return jsonResp(handleGetSuiviManuel(e.parameter));
     if (action === 'getArretsCaisse')  return jsonResp(handleGetArretsCaisse(e.parameter));
     if (action === 'getDossiers')     return jsonResp(handleGetDossiers(e.parameter));
     if (action === 'getDossiersIndex') return jsonResp(handleGetDossiersIndex());
@@ -2426,6 +2448,93 @@ function handleGetFinition(data) {
   }).filter(x => x.id);
   if (data && data.dossierId) list = list.filter(x => String(x.dossierId) === String(data.dossierId));
   return { ok:true, finition:(list[list.length - 1] || null), finitions:list };
+}
+
+// ══════════════════════════════════════════════════════════════
+// SUIVI MANUEL — persistance de la fiche remplie à la main
+// ══════════════════════════════════════════════════════════════
+// Upsert par ID (= 'SM_' + dossierId → une fiche par dossier). Aucune incidence
+// sur la progression, les tâches ou les états d'étape : c'est une MAIN COURANTE,
+// pas un pointage. Le dossier avance par ses tâches, exactement comme avant.
+function handleSaveSuiviManuel(data) {
+  const f = (data && data.suivi) || null;
+  if (!f || !f.dossierId) return { ok:false, error:'Suivi manuel invalide' };
+  const ss = getSS();
+  const sh = ss.getSheetByName(SHEET_SUIVI_MANUEL) ||
+             ensureSheet(ss, SHEET_SUIVI_MANUEL, SUIVI_MANUEL_HEADERS_);
+  // Migration douce : en-tête élargi après coup → on le repose (même parade que
+  // la feuille Finitions, sinon les colonnes ajoutées sortiraient sans titre).
+  if (sh.getLastColumn() < SUIVI_MANUEL_HEADERS_.length) {
+    sh.getRange(1, 1, 1, SUIVI_MANUEL_HEADERS_.length).setValues([SUIVI_MANUEL_HEADERS_])
+      .setBackground('#1a4a3a').setFontColor('#ffffff').setFontWeight('bold');
+  }
+  let achats = '[]';
+  try { achats = (typeof f.achats === 'string') ? f.achats : JSON.stringify(f.achats || []); }
+  catch (_) { achats = '[]'; }
+  const id  = String(f.id || ('SM_' + f.dossierId));
+  const txt = function(v) { return String(v == null ? '' : v); };
+  const row = [
+    id, String(f.dossierId), txt(f.numeroDossier), txt(f.client),
+    txt(f.paoRecuLe), txt(f.paoHeure), txt(f.paoPar), txt(f.paoVisa),
+    (f.suiviCoche ? 'oui' : ''), txt(f.suiviLe), txt(f.suiviPar),
+    achats, txt(f.blocage), txt(f.blocageDetail),
+    txt(f.dosRecuLe), txt(f.dosHeure), txt(f.dosPar), txt(f.dosVisa),
+    txt(f.remarques), txt(f.savedBy), txt(f.savedAt) || new Date().toISOString()
+  ];
+  // ⚠️ TOUT en format TEXTE, et le format AVANT les valeurs. Sans ça Sheets relit
+  // « 2026-12-22 » comme une Date (renvoyée « Tue Dec 22 2026 … GMT+0300 », que le
+  // front refuse de lire) et « 11:05 » comme une heure du 30/12/1899. Constaté à
+  // l'aller-retour du déploiement du 22/12 ; même parade que la colonne Echeance
+  // des tâches. Poser le format APRÈS ne sert à rien : la valeur est déjà convertie.
+  const poser = function(ligne) {
+    const dest = sh.getRange(ligne, 1, 1, row.length);
+    dest.setNumberFormat('@');
+    dest.setValues([row]);
+  };
+  const last = sh.getLastRow();
+  if (last > 1) {
+    const ids = sh.getRange(2, 1, last - 1, 1).getValues();
+    for (let i = 0; i < ids.length; i++) {
+      if (String(ids[i][0]) === id) {
+        poser(i + 2);
+        _logAction_('SUIVI_MANUEL', txt(f.savedBy), id + ' / ' + txt(f.numeroDossier));
+        return { ok:true, id:id, updated:true };
+      }
+    }
+  }
+  poser(last < 1 ? 2 : last + 1);
+  _logAction_('SUIVI_MANUEL', txt(f.savedBy), id + ' / ' + txt(f.numeroDossier) + ' (creation)');
+  return { ok:true, id:id };
+}
+
+function handleGetSuiviManuel(data) {
+  const sh = getSS().getSheetByName(SHEET_SUIVI_MANUEL);
+  if (!sh) return { ok:true, suivis:[] };
+  const last = sh.getLastRow();
+  if (last <= 1) return { ok:true, suivis:[] };
+  const width = Math.min(SUIVI_MANUEL_HEADERS_.length, sh.getLastColumn());
+  const rows  = sh.getRange(2, 1, last - 1, width).getValues();
+  let list = rows.map(function(r) {
+    let achats = [];
+    try { achats = r[11] ? JSON.parse(r[11]) : []; } catch (_) { achats = []; }
+    if (!Array.isArray(achats)) achats = [];
+    return {
+      id:String(r[0] || ''), dossierId:String(r[1] || ''),
+      numeroDossier:String(r[2] || ''), client:String(r[3] || ''),
+      paoRecuLe:String(r[4] || ''), paoHeure:String(r[5] || ''),
+      paoPar:String(r[6] || ''),    paoVisa:String(r[7] || ''),
+      suiviCoche:String(r[8] || '').toLowerCase() === 'oui',
+      suiviLe:String(r[9] || ''),   suiviPar:String(r[10] || ''),
+      achats:achats,                blocage:String(r[12] || ''),
+      blocageDetail:String(r[13] || ''),
+      dosRecuLe:String(r[14] || ''), dosHeure:String(r[15] || ''),
+      dosPar:String(r[16] || ''),    dosVisa:String(r[17] || ''),
+      remarques:String(r[18] || ''), savedBy:String(r[19] || ''),
+      savedAt:String(r[20] || '')
+    };
+  }).filter(function(x) { return x.id && x.dossierId; });
+  if (data && data.dossierId) list = list.filter(function(x) { return String(x.dossierId) === String(data.dossierId); });
+  return { ok:true, suivis:list };
 }
 
 // ── Arrêts de caisse (clôtures) : persistance Sheet ────────

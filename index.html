@@ -1492,6 +1492,10 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
             <span class="sidebar-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg></span>
             <span class="sidebar-label">Suivi commande</span>
           </button>
+          <button class="nav-btn sidebar-btn" data-roles="admin,chef_atelier,commerciale,gestionnaire" onclick="showPage('suivi-manuel',this)" aria-label="Suivi manuel">
+            <span class="sidebar-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></span>
+            <span class="sidebar-label">Suivi manuel</span>
+          </button>
           <button class="nav-btn sidebar-btn" data-roles="admin,commerciale,chef_atelier,pao,gestionnaire" onclick="showPage('suivi-bat',this)" aria-label="Suivi BAT">
             <span class="sidebar-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 15l2 2 4-4"/></svg></span>
             <span class="sidebar-label">Suivi BAT <span id="navBatBadge" style="display:none;background:#2563eb;color:#fff;border-radius:20px;padding:1px 7px;font-size:11px;font-weight:700;margin-left:2px" aria-live="polite">0</span></span>
@@ -2907,6 +2911,23 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
        Gauche = ce qui n'a pas encore de jour. Droite = la journée choisie,
        dans l'ordre de passage. Tout le contenu est rendu par renderTravauxJour().
   -->
+  <!-- SUIVI MANUEL — la fiche papier de l'atelier, tenue dans le POS.
+       Reprend l'onglet « Suivi manuel » du classeur de suivi par commercial :
+       colonnes de gauche renseignées par le POS (priorité, client, articles,
+       étape, responsables), cinq colonnes de droite remplies à la main
+       (fichier PAO reçu, case suivi, achats, blocage, dossier reçu).
+       Tout le contenu est rendu par renderSuiviManuel(). -->
+  <div class="page" id="page-suivi-manuel" data-roles="admin,chef_atelier,commerciale,gestionnaire">
+    <div class="page-topbar">
+      <div>
+        <h1 class="page-title">Suivi manuel</h1>
+        <p class="page-subtitle">La feuille de l'atelier : ce que le POS sait &agrave; gauche, ce qui se remplit &agrave; la main &agrave; droite</p>
+      </div>
+      <div id="smTopActions" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+    </div>
+    <div id="smContainer"></div>
+  </div>
+
   <div class="page" id="page-travaux-jour" data-roles="admin,chef_atelier,commerciale">
     <div class="page-topbar">
       <div>
@@ -4412,7 +4433,7 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
 
 <div id="toast-container"></div>
 
-<script src="./app.js?v=20261221-annuler-vente-lot"></script>
+<script src="./app.js?v=20261222-suivi-manuel"></script>
 
 <!-- Apps Script code: voir Code.gs -->
 
@@ -4571,6 +4592,11 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
         <button class="btn-login" style="width:auto;padding:12px 20px;margin-top:0" onclick="saveEtapeNote()">Enregistrer</button>
       </div>
     </div>
+  </div>
+
+  <!-- MODAL SUIVI MANUEL — corps rempli par smOuvrir() -->
+  <div class="modal-overlay" id="smModal">
+    <div class="modal" id="smModalBody"></div>
   </div>
 
   <!-- MODAL RÉAFFECTATION D'OPÉRATEUR -->

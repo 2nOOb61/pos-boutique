@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '271 · 2026-12-21';
+const APP_VERSION = '272 · 2026-12-22';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -316,6 +316,7 @@ const PAGE_LABELS = {
   attribution:     'Attribution / Dossiers',
   production:      'Production / Tâches',
   suivi:           'Suivi commande',
+  'suivi-manuel':  'Suivi manuel (fiche atelier)',
   tableau:         'Tableau des tâches (Kanban)',
   messagerie:      'Messagerie',
   config:          'Configuration (admin)',
@@ -362,6 +363,10 @@ const PAGE_ACCESS = {
   tableau:        ['admin','chef_atelier','operateur_prod','machiniste','pao','finition','livreur','gestionnaire','commerciale'],
   // Suivi commande : lecture seule, aucun nom d'operateur affiche -> ouvert a tous les roles.
   suivi:          ['admin','chef_atelier','operateur_prod','machiniste','pao','finition','livreur','caissier','commerciale','utilisateur','gestionnaire','comptable'],
+  // Suivi manuel : la fiche papier de l'atelier. Elle classe par PRIORITÉ, donc
+  // elle dit l'échéance — même cercle que « Travaux du jour » et le calendrier,
+  // jamais les rôles d'atelier (cf. _voitDelais, le cloisonnement des délais).
+  'suivi-manuel': ['admin','chef_atelier','commerciale','gestionnaire'],
 };
 // Pages réservées au SUPER ADMIN uniquement (les autres admins ne les voient pas).
 const SUPERADMIN_ONLY_PAGES = ['users', 'journal'];
@@ -876,6 +881,13 @@ function showPage(id, btn, bnavBtn) {
     if (APPS_SCRIPT_URL) Promise.all([loadDossiers(), _loadTachesQuietly(), _loadFinitionsFromScript(),
         loadCommandesFromScript(), loadReservationsFromScript(), loadBatsFromScript()])
       .then(() => { _sviFinLoaded = true; _sviBatsLoaded = true; _ensureDossierLinks(); renderSuiviPage(); }).catch(()=>{}); }
+  // Suivi manuel : les fiches remplies à la main vivent dans leur propre feuille,
+  // et les courses disent « en livraison » (règle de priorité P1) — sans ces deux
+  // lectures la feuille sortirait vierge et mal classée.
+  if (id==='suivi-manuel'){ _ensureDossierLinks(); renderSuiviManuel();
+    if (APPS_SCRIPT_URL) Promise.all([loadDossiers(), _loadTachesQuietly(), _smLoadFromScript(),
+        loadCommandesFromScript(), loadReservationsFromScript(), loadLivEtatsFromScript()])
+      .then(() => { _ensureDossierLinks(); renderSuiviManuel(); }).catch(()=>{}); }
   if (id==='messagerie')   { loadMessagerie(); _autoRefreshMessagerie(); }
   if (id==='patron')       { renderControlFinance(); renderPatronEncaissements(); renderPatronDashboard(); _autoRefreshPatron(); loadEncaissementsFromScript().then(renderPatronEncaissements).catch(()=>{}); }
   if (id==='journal')      { loadJournal(); }
@@ -5449,7 +5461,7 @@ async function apiCall(payload) {
   if (!APPS_SCRIPT_URL) return null;
 
   // ── LECTURES & LOGIN : requête GET avec params individuels ─
-  const getActions = ['getProducts', 'getSales', 'ping', 'initSheets', 'login', 'getUsers', 'getReservations', 'getCommandes', 'getCommandesIndex', 'getEncaissements', 'getDepenses', 'getCoursesLibres', 'getLivraisonsEtats', 'getLivraisonsJournal', 'getBats', 'getFinition', 'getArretsCaisse', 'getJournal', 'getDossiers', 'getDossiersIndex', 'getTaches', 'getDashboard', 'getControlPatron', 'getComments', 'getNotifs', 'getModifs', 'getShopConfig', 'getRythme', 'getDriveFolderUrl', 'getSharedFiles', 'getMachineSessions', 'getMatieres', 'getMouvementsMatieres'];
+  const getActions = ['getProducts', 'getSales', 'ping', 'initSheets', 'login', 'getUsers', 'getReservations', 'getCommandes', 'getCommandesIndex', 'getEncaissements', 'getDepenses', 'getCoursesLibres', 'getLivraisonsEtats', 'getLivraisonsJournal', 'getBats', 'getFinition', 'getArretsCaisse', 'getJournal', 'getDossiers', 'getDossiersIndex', 'getTaches', 'getDashboard', 'getControlPatron', 'getComments', 'getNotifs', 'getModifs', 'getShopConfig', 'getRythme', 'getDriveFolderUrl', 'getSharedFiles', 'getMachineSessions', 'getMatieres', 'getMouvementsMatieres', 'getSuiviManuel'];
   if (getActions.includes(payload.action)) {
     const buildUrl = () => {
       let url = APPS_SCRIPT_URL + '?action=' + payload.action;
@@ -5537,7 +5549,11 @@ async function apiCall(payload) {
   // sans commande. Les deux sont dédoublonnées côté serveur (addCommande par id et
   // par uid, col 31 ; updateCommande par uid, et c'est un écrasement de champs par
   // id), donc les rejouer n'écrit jamais deux fois.
-  const strictWrites = ['addBat', 'saveNotif', 'addCommande', 'updateCommande'];
+  // saveSuiviManuel : upsert par ID (`SM_<dossierId>`), donc rejouable sans doublon.
+  // Sans ce classement, une réponse illisible rendait `{ok:true}` et la page
+  // annonçait « Fiche enregistrée » pour une saisie qui n'était jamais arrivée —
+  // exactement ce qui faisait disparaître les retours de la PAO.
+  const strictWrites = ['addBat', 'saveNotif', 'addCommande', 'updateCommande', 'saveSuiviManuel'];
   const strict = strictWrites.includes(payload.action);
   // Le jeton voyage avec chaque ecriture.
   const sent = _authToken() ? { ...payload, tk: _authToken() } : payload;
@@ -35353,4 +35369,990 @@ function tjImprimerJour(){
     <p class="foot">Ordre posé dans « Travaux du jour ». Toute modification passe par le responsable de production.</p>`;
   if (typeof _pcfOpenReportWindow === 'function') _pcfOpenReportWindow(html, 'Travaux du jour — ' + jour);
   else { const w = window.open('', '_blank'); if (w) { w.document.write(html); w.document.close(); w.print(); } }
+}
+
+
+/* ════════════════════════════════════════════════════════════════════════════
+   SUIVI MANUEL — la fiche que l'atelier remplit à la main, tenue dans le POS
+   ════════════════════════════════════════════════════════════════════════════
+   Reprend à l'identique l'onglet « Suivi manuel » du classeur
+   « 4EVER – Suivi des commandes par commercial » : à gauche ce que le POS sait
+   déjà (priorité, client, articles, étape, responsables), à droite les colonnes
+   qui n'existaient que sur le papier —
+     · FICHIER PAO reçu   : le / heure / par / visa
+     · case Suivi         : le dossier est pris en main
+     · Achat              : ce qu'il faut acheter, coché quand c'est fait
+     · Blocage            : ce qui arrête le dossier
+     · DOSSIER reçu       : le / heure / par / visa
+   Ces mains-là restaient sur une feuille posée sur un bureau. Elles vivent
+   maintenant dans la feuille `SuiviManuel` (une ligne par dossier, upsert), donc
+   tous les postes voient la même fiche, et l'impression la ressort — remplie de
+   ce qui est déjà saisi, avec des pointillés partout où il reste à écrire.
+
+   ⚠️ Ce module n'avance AUCUN dossier : il n'écrit ni tâche, ni état d'étape, ni
+   progression. Cocher « Suivi » ne termine pas une étape — c'est une main
+   courante, pas un pointage. La seule source de l'avancement reste les tâches.
+   ════════════════════════════════════════════════════════════════════════════ */
+
+let suivisManuels   = [];      // fiches chargées de la feuille SuiviManuel
+let _smLoaded       = false;   // la lecture a-t-elle abouti au moins une fois ?
+let _smPrio         = '';      // '' = toutes | P1 | P2 | P3 | DORMANT | VERIF
+let _smEtat         = 'tous';  // tous | arempl | encours | bloques | complets
+let _smSearch       = '';
+let _smCommercial    = '';
+let _smEditId       = null;    // dossier ouvert dans le modal
+
+// Les HUIT motifs de la liste déroulante de la colonne Blocage du classeur
+// (validation de données, colonne I de l'onglet « Suivi manuel »). Repris mot pour
+// mot : un motif choisi dans une liste se compte et se trie, une phrase libre non.
+// La précision libre vit à côté, dans `blocageDetail`.
+const _SM_BLOCAGES = ['Achat / fourniture','Matière manquante','PAO / BAT',
+  'Validation client','Machine / panne','Paiement client','Livraison / course','Autre'];
+
+function _smEsc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// ── Lecture / écriture de la feuille ────────────────────────────────────────
+async function _smLoadFromScript(){
+  if (!APPS_SCRIPT_URL) return;
+  try {
+    const r = await apiCall({ action:'getSuiviManuel' });
+    if (r && r.ok) { suivisManuels = Array.isArray(r.suivis) ? r.suivis : []; _smLoaded = true; }
+  } catch(e){}
+}
+
+// Fiche vierge : toutes les colonnes manuelles, pour qu'un dossier jamais touché
+// se lise comme les autres au lieu de semer des `undefined` dans l'affichage.
+function _smVierge(d){
+  return {
+    id:'SM_' + (d ? d.id : ''), dossierId:(d ? d.id : ''),
+    numeroDossier:(d && (d.numeroDossier || d.id)) || '', client:(d && d.client) || '',
+    paoRecuLe:'', paoHeure:'', paoPar:'', paoVisa:'',
+    suiviCoche:false, suiviLe:'', suiviPar:'',
+    achats:[], blocage:'', blocageDetail:'',
+    dosRecuLe:'', dosHeure:'', dosPar:'', dosVisa:'',
+    remarques:'', savedBy:'', savedAt:''
+  };
+}
+
+function _smFicheMap(){
+  const m = new Map();
+  (Array.isArray(suivisManuels) ? suivisManuels : []).forEach(f => {
+    if (f && f.dossierId) m.set(String(f.dossierId), f);
+  });
+  return m;
+}
+
+function _smFiche(dossierId){
+  const d = (Array.isArray(dossiers) ? dossiers : []).find(x => x.id === dossierId);
+  return _smFicheMap().get(String(dossierId)) || _smVierge(d || { id:dossierId });
+}
+
+// Un achat compte dès qu'il porte un texte : une ligne cochée mais vide ne dit rien.
+function _smAchats(f){
+  return (Array.isArray(f && f.achats) ? f.achats : [])
+    .map(a => ({ fait: !!(a && a.fait), texte: String((a && a.texte) || '').trim() }))
+    .filter(a => a.texte || a.fait);
+}
+
+// « Rien de rempli » : aucune des cinq colonnes manuelles n'a été touchée.
+function _smVide(f){
+  if (!f) return true;
+  return !f.paoRecuLe && !f.paoHeure && !f.paoPar && !f.paoVisa
+      && !f.suiviCoche && !String(f.blocage || '').trim()
+      && !String(f.blocageDetail || '').trim() && !_smAchats(f).length
+      && !f.dosRecuLe && !f.dosHeure && !f.dosPar && !f.dosVisa
+      && !String(f.remarques || '').trim();
+}
+
+// ── Priorité : les règles du classeur, à la lettre ──────────────────────────
+// Échéance absente → À vérifier ; retard de plus de 30 j → Dormant ; en retard →
+// P1 si le dossier est marqué urgent, sinon P2 ; échéance aujourd'hui ou demain,
+// ou course déjà partie, → P1 ; au-delà → P3. Datées du jour de l'affichage.
+const _SM_PRIOS = [
+  { code:'P1',      label:'P1 — à sortir aujourd\u2019hui', c:'#b91c1c', bg:'#fee2e2',
+    hint:'Échéance aujourd\u2019hui ou demain, dépassée sur un dossier urgent, ou course déjà partie' },
+  { code:'P2',      label:'P2 — en retard',                 c:'#c2410c', bg:'#ffedd5',
+    hint:'Échéance dépassée, dossier non marqué urgent' },
+  { code:'P3',      label:'P3 — à venir',                   c:'#2563eb', bg:'#dbeafe',
+    hint:'Échéance à deux jours ou plus' },
+  { code:'DORMANT', label:'Dormant',                        c:'#78716c', bg:'#f5f5f4',
+    hint:'Échéance dépassée de plus de 30 jours — à trancher avec le commercial' },
+  { code:'VERIF',   label:'À vérifier',                     c:'#7c3aed', bg:'#ede9fe',
+    hint:'Aucune échéance saisie : impossible de classer ce dossier' },
+];
+function _smPrioConf(code){ return _SM_PRIOS.find(p => p.code === code) || _SM_PRIOS[4]; }
+
+function _smPriorite(d, enLivraison){
+  const ech  = _toIsoDate(d.dateLivraison || d.dateLivraisonProd || '');
+  const jours = ech ? _daysUntil(ech) : null;
+  if (jours == null) return { code:'VERIF', ech:'', jours:null };
+  if (jours < -30)   return { code:'DORMANT', ech, jours };
+  if (jours < 0)     return { code:(_estUrgent(d) ? 'P1' : 'P2'), ech, jours };
+  if (enLivraison)   return { code:'P1', ech, jours };
+  if (jours <= 1)    return { code:'P1', ech, jours };
+  return { code:'P3', ech, jours };
+}
+
+// ── Étape actuelle : les libellés du classeur ───────────────────────────────
+const _SM_ETAPE_LABELS = {
+  CREE:'Créé (non lancé)', VALID_CMD:'Validation commande', PAO:'PAO',
+  RETOUR_CLIENT:'Validation client', MODIFICATIONS:'Modifications',
+  VALID_CLIENT2:'Validation client 2', BAT:'BAT', ACHAT:'Achat',
+  PRODUCTION:'Production', FINITION:'Finition', LIVRE:'Livré (prod)',
+};
+function _smEtapeLabel(code){ return _SM_ETAPE_LABELS[code] || code || '—'; }
+
+// ── Responsables : « Commercial : … / PAO : … (terminé) / Production : … » ───
+// Mêmes sources que le classeur : les tâches effectives (pointages + états posés
+// à la main) rangées par pôle, et le commercial lu sur la vente d'origine.
+const _SM_POLES = [
+  { label:'PAO',        codes:['PAO','MODIFICATIONS'] },
+  { label:'Achat',      codes:['ACHAT'] },
+  { label:'Production', codes:['PRODUCTION'] },
+  { label:'Finition',   codes:['FINITION'] },
+];
+const _SM_ST_LABELS = { A_FAIRE:'à faire', EN_COURS:'en cours', TERMINE:'terminé' };
+
+// ⚠️ DEUX sources, et il faut les DEUX. `_tachesEff` applique la règle du POS
+// « un état posé à la main REMPLACE le pointage de son étape » : il retire donc les
+// tâches réelles d'une étape pilotée. Sur la fiche d'atelier, ça effaçait le nom de
+// celui qui fait le travail — « Finition : validé à la main par Elisoa » ne dit pas
+// que c'est chris qui finit. On liste donc les tâches BRUTES (qui fait quoi) puis
+// les états posés à la main (qui a validé), exactement comme le classeur.
+// Cela ne change RIEN à l'avancement : on affiche, on ne recalcule pas.
+function _smResponsables(dt, brut, commercial){
+  const lignes = [];
+  if (commercial) lignes.push({ pole:'Commercial', gens:[commercial] });
+  const stLab = t => _SM_ST_LABELS[t.statut] || String(t.statut || '').toLowerCase();
+  _SM_POLES.forEach(p => {
+    const gens = [];
+    const pousser = txt => { if (txt && !gens.includes(txt)) gens.push(txt); };
+    (Array.isArray(brut) ? brut : []).filter(t => p.codes.includes(t.etapeCode)).forEach(t => {
+      const qui = _resolveOperatorLabel(t.operateur || '') || '';
+      pousser(qui ? qui + ' (' + stLab(t) + ')' : '(' + stLab(t) + ')');
+    });
+    dt.filter(t => p.codes.includes(t.etapeCode) && t.manuel).forEach(t => {
+      const qui = _resolveOperatorLabel(t.operateur || '') || '';
+      // Défaut d'atelier posé par `_tachesEff` quand le dossier est piloté ailleurs :
+      // personne n'a rien validé, ne pas l'annoncer comme une main.
+      if (!qui && t.statut === 'A_FAIRE') return;
+      pousser((t.statut === 'TERMINE' ? 'validé' : stLab(t)) + ' à la main' + (qui ? ' par ' + qui : ''));
+    });
+    if (gens.length) lignes.push({ pole:p.label, gens });
+  });
+  return lignes;
+}
+
+// ── Articles : une ligne par article, avec sa quantité ──────────────────────
+// Le dossier ne porte qu'un libellé concaténé et une quantité totale ; le détail
+// vit sur la vente d'origine. On la retrouve par sourceType/sourceId, comme
+// `_tjCommandes`, et on retombe sur le dossier quand elle n'est pas chargée.
+function _smSourceMap(){
+  const m = new Map();
+  const noter = (kind, list) => {
+    (Array.isArray(list) ? list : []).forEach(s => {
+      if (!s) return;
+      m.set(kind + ':' + String(s.id), { kind, s });
+    });
+  };
+  noter('commande', commandes);
+  noter('reservation', reservations);
+  return m;
+}
+
+// ⚠️ Les dossiers venus du Sheet NE PORTENT PAS `sourceType` / `sourceId` : la
+// feuille Dossiers ne stocke que `SourceVente` (« Commande #<id> »). On passe donc
+// par `_dossierSourceKey`, le champ qui DÉCLARE le lien — sinon la vente n'est
+// jamais retrouvée, les articles sortent concaténés avec une quantité totale et la
+// colonne Commercial reste vide sur toute la feuille.
+function _smSourceDe(d, srcMap){
+  const key = _dossierSourceKey(d);
+  if (!key) return null;
+  return srcMap.get(key) || { kind:key.split(':')[0], s:null, absente:true };
+}
+
+// Une vente comptant n'a plus rien à suivre : elle est partie avec le client.
+function _smIssuDeVente(d){
+  return /^\s*vente\s*#/i.test(String((d && d.sourceVente) || ''));
+}
+
+function _smArticles(d, src){
+  const items = (src && src.s && Array.isArray(src.s.items)) ? src.s.items : [];
+  if (items.length) {
+    return items.filter(i => i && i.name)
+      .map(i => ({ nom:String(i.name), qty:Number(i.qty || 1) || 1 }));
+  }
+  if (d.produit) return [{ nom:String(d.produit), qty:Number(d.quantite || 1) || 1 }];
+  return [];
+}
+
+// ── Périmètre : les dossiers qui attendent encore quelque chose ─────────────
+// Le classeur part des commandes « En attente ». Ici : tout dossier non abandonné
+// dont la vente d'origine n'est ni annulée ni finalisée — plus les dossiers créés
+// à la main, qui n'ont pas de vente derrière eux. Un dossier clôturé sort.
+function _smRows(){
+  const idx    = _tachesParDossier();
+  const srcMap = _smSourceMap();
+  const fiches = _smFicheMap();
+  const comm   = _sviCommercialMap();
+  const out = [];
+  (Array.isArray(dossiers) ? dossiers : []).forEach(d => {
+    // ⚠️ On NE sort PAS les dossiers dont la production est finie (`_dossierClosed`) :
+    // le classeur les garde, étape « Livré (prod) ». Une commande encore en attente
+    // a toujours une fiche à remettre et, le plus souvent, un reste à encaisser —
+    // les écarter faisait disparaître 37 commandes en attente de la feuille.
+    if (!d || _dossierAnnule(d)) return;
+    if (_smIssuDeVente(d)) return;
+    const src = _smSourceDe(d, srcMap);
+    // Périmètre du classeur : les ventes ENCORE EN ATTENTE. Une commande finalisée
+    // ou annulée est sortie du circuit, et une vente que le POS n'a pas chargée ne
+    // peut pas être affichée honnêtement — on l'écarte plutôt que de la deviner.
+    if (src && (src.absente || !src.s || src.s.status !== 'pending')) return;
+    const r0 = _sviRow(d, idx);
+    const kind  = src ? src.kind : 'commande';
+    const enLiv = (src && src.s) ? (_livStatut(kind, src.s.id) === 'EN_LIVRAISON') : false;
+    const prio  = _smPriorite(d, enLiv);
+    const etape = (String(d.statut || '') === 'CREE')
+      ? 'CREE'
+      : (r0.done ? 'LIVRE' : (r0.cur || (ETAPES_CONFIG.some(e => e.code === d.statut) ? d.statut : 'CREE')));
+    const f = fiches.get(String(d.id)) || _smVierge(d);
+    out.push({
+      id:d.id, numero:d.numeroDossier || d.id, client:d.client || '—',
+      articles:_smArticles(d, src),
+      etapeCode:etape, etapeLabel:_smEtapeLabel(etape),
+      responsables:_smResponsables(r0.dt, idx.get(d.id) || [], comm(d)),
+      prio:prio.code, ech:prio.ech, jours:prio.jours, enLiv,
+      urgent:r0.urgent, done:r0.done,
+      srcKey:_dossierSourceKey(d) || ('dossier:' + d.id),
+      avancement:(r0.nbDone * 1000) + (Number(d.progression) || 0),
+      commercial:(src && src.s ? _resolveOperatorLabel(src.s.caissier || '') : '') || comm(d),
+      fiche:f, vide:_smVide(f),
+      achats:_smAchats(f), blocage:String(f.blocage || '').trim(),
+      blocageDetail:String(f.blocageDetail || '').trim(),
+    });
+  });
+  // ⚠️ Le classeur porte des dossiers EN DOUBLE hérités (même commande, deux ids :
+  // `D_CMD_<id>` et `D_CMD_<id>_<suffixe>`). `_dedupDossiers` les fusionne à l'entrée
+  // de la page, mais on ne s'y fie pas : une commande comptée deux fois, c'est une
+  // ligne de plus à remplir pour rien. On garde le dossier le plus avancé.
+  const parSrc = new Map();
+  out.forEach(r => {
+    const vu = parSrc.get(r.srcKey);
+    if (!vu || r.avancement > vu.avancement) parSrc.set(r.srcKey, r);
+  });
+  out.length = 0; out.push(...parSrc.values());
+
+  const ordre = { P1:0, P2:1, P3:2, DORMANT:3, VERIF:4 };
+  out.sort((a,b) => (ordre[a.prio] - ordre[b.prio])
+    || (b.urgent?1:0) - (a.urgent?1:0)
+    || String(a.client).localeCompare(String(b.client), 'fr'));
+  return out;
+}
+
+// ── Filtres ────────────────────────────────────────────────────────────────
+function _smMatchEtat(r){
+  if (_smEtat === 'tous')     return true;
+  if (_smEtat === 'arempl')   return r.vide;
+  if (_smEtat === 'encours')  return !r.vide && !(r.fiche.dosRecuLe && r.fiche.paoRecuLe);
+  if (_smEtat === 'bloques')  return !!(r.blocage || r.blocageDetail);
+  if (_smEtat === 'complets') return !!(r.fiche.paoRecuLe && r.fiche.dosRecuLe);
+  return true;
+}
+function _smMatchRecherche(r){
+  const q = _smSearch.trim().toLowerCase();
+  if (!q) return true;
+  const foin = [r.numero, r.client, r.etapeLabel, r.commercial, r.blocage, r.blocageDetail,
+    r.articles.map(a => a.nom).join(' '),
+    r.achats.map(a => a.texte).join(' ')].join(' ').toLowerCase();
+  return q.split(/\s+/).every(mot => foin.includes(mot));
+}
+function _smFiltrer(rows){
+  return rows.filter(r =>
+    (!_smPrio || r.prio === _smPrio) &&
+    (!_smCommercial || r.commercial === _smCommercial) &&
+    _smMatchEtat(r) && _smMatchRecherche(r));
+}
+
+// ── Rendu ──────────────────────────────────────────────────────────────────
+function _smBadgePrio(code){
+  const p = _smPrioConf(code);
+  return `<span class="sm-prio" style="color:${p.c};background:${p.bg}" title="${_smEsc(p.hint)}">${_smEsc(p.code === 'P1' || p.code === 'P2' || p.code === 'P3' ? p.code : p.label)}</span>`;
+}
+
+// Bloc « Reçu le / Heure / Par / Visa » : rempli, il se lit d'un coup d'œil ;
+// vide, il le DIT — un blanc muet se confond avec une colonne sans objet.
+function _smRecuHtml(le, heure, par, visa){
+  if (!le && !heure && !par && !visa)
+    return '<span class="sm-todo">à remplir</span>';
+  const bouts = [];
+  if (le)    bouts.push('<b>' + _smEsc(_dispDate(le) || le) + '</b>');
+  if (heure) bouts.push(_smEsc(heure));
+  if (par)   bouts.push('par ' + _smEsc(par));
+  if (visa)  bouts.push('visa ' + _smEsc(visa));
+  return '<span class="sm-recu">' + bouts.join(' · ') + '</span>';
+}
+
+function _smAchatsHtml(achats){
+  if (!achats.length) return '<span class="sm-dash">—</span>';
+  return '<ul class="sm-ach">' + achats.map(a =>
+    `<li class="${a.fait ? 'sm-ach--ok' : ''}">${a.fait ? '☑' : '☐'} ${_smEsc(a.texte || '(sans libellé)')}</li>`
+  ).join('') + '</ul>';
+}
+
+function _smRespHtml(lignes){
+  if (!lignes.length) return '<span class="sm-dash">—</span>';
+  return lignes.map(l =>
+    `<div class="sm-resp-l"><span class="sm-resp-p">${_smEsc(l.pole)}</span> ${_smEsc(l.gens.join(', '))}</div>`
+  ).join('');
+}
+
+function _smArticlesHtml(articles){
+  if (!articles.length) return '<span class="sm-dash">—</span>';
+  return articles.map(a =>
+    `<div class="sm-art">${_smEsc(a.nom)} <b>×${a.qty}</b></div>`).join('');
+}
+
+function _smLigneHtml(r){
+  const f = r.fiche;
+  return `<tr class="${r.vide ? 'sm-tr--vide' : ''}${r.blocage ? ' sm-tr--bloc' : ''}">
+    <td class="sm-c">${_smBadgePrio(r.prio)}${r.urgent ? '<div class="sm-urg">URGENT</div>' : ''}</td>
+    <td><div class="sm-ref">${_smEsc(r.numero)}</div><div class="sm-cli">${_smEsc(r.client)}</div>
+        ${r.ech ? `<div class="sm-ech">${_smEsc(_dispDate(r.ech) || r.ech)}${r.jours != null && r.jours < 0 ? ' · retard ' + (-r.jours) + ' j' : ''}</div>` : '<div class="sm-ech sm-ech--no">sans échéance</div>'}</td>
+    <td>${_smArticlesHtml(r.articles)}</td>
+    <td class="sm-c"><span class="sm-etape">${_smEsc(r.etapeLabel)}</span>${r.enLiv ? '<div class="sm-enliv">en livraison</div>' : ''}</td>
+    <td class="sm-resp">${_smRespHtml(r.responsables)}</td>
+    <td>${_smRecuHtml(f.paoRecuLe, f.paoHeure, f.paoPar, f.paoVisa)}</td>
+    <td class="sm-c">
+      <button type="button" class="sm-check${f.suiviCoche ? ' sm-check--on' : ''}"
+              onclick="smToggleSuivi('${_smEsc(r.id)}')"
+              title="${f.suiviCoche ? 'Suivi pris en main' + (f.suiviPar ? ' par ' + _smEsc(f.suiviPar) : '') : 'Cocher : le dossier est pris en main'}">
+        ${f.suiviCoche ? '✓' : ''}
+      </button>
+      ${f.suiviCoche && f.suiviPar ? `<div class="sm-sub">${_smEsc(f.suiviPar)}</div>` : ''}
+    </td>
+    <td>${_smAchatsHtml(r.achats)}</td>
+    <td>${r.blocage
+      ? `<span class="sm-bloc">${_smEsc(r.blocage)}</span>${r.blocageDetail ? `<div class="sm-bloc-d">${_smEsc(r.blocageDetail)}</div>` : ''}`
+      : (r.blocageDetail ? `<div class="sm-bloc-d">${_smEsc(r.blocageDetail)}</div>` : '<span class="sm-dash">—</span>')}</td>
+    <td>${_smRecuHtml(f.dosRecuLe, f.dosHeure, f.dosPar, f.dosVisa)}</td>
+    <td class="sm-c">
+      <button type="button" class="sm-btn sm-btn--fill" onclick="smOuvrir('${_smEsc(r.id)}')">Remplir</button>
+      <button type="button" class="sm-btn" onclick="printSuiviManuelFiche('${_smEsc(r.id)}')" title="Imprimer la fiche de ce dossier">Fiche</button>
+    </td>
+  </tr>`;
+}
+
+function _smKpisHtml(rows){
+  const n = c => rows.filter(r => r.prio === c).length;
+  const vides   = rows.filter(r => r.vide).length;
+  const bloques = rows.filter(r => r.blocage || r.blocageDetail).length;
+  const achats  = rows.reduce((s, r) => s + r.achats.filter(a => !a.fait).length, 0);
+  const box = (cls, v, t, s) =>
+    `<div class="sm-kpi ${cls}"><div class="sm-kpi-v">${v}</div><div class="sm-kpi-t">${t}</div><div class="sm-kpi-s">${s}</div></div>`;
+  return `<div class="sm-kpis">
+    ${box('sm-kpi--p1', n('P1'), 'P1', 'À sortir aujourd\u2019hui ou demain')}
+    ${box('sm-kpi--p2', n('P2'), 'P2', 'Échéance déjà dépassée')}
+    ${box('sm-kpi--todo', vides, 'Fiches vierges', 'Aucune colonne manuelle remplie')}
+    ${box('sm-kpi--bloc', bloques, 'Blocages', 'Un blocage est écrit sur la fiche')}
+    ${box('sm-kpi--ach', achats, 'Achats en attente', 'Lignes d\u2019achat non cochées')}
+  </div>`;
+}
+
+function _smFiltresHtml(rows){
+  const commerciaux = [...new Set(rows.map(r => r.commercial).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'fr'));
+  const chip = (code, label, n) =>
+    `<button type="button" class="sm-chip${_smPrio === code ? ' sm-chip--on' : ''}" onclick="smSetPrio('${code}')">${label}<span class="sm-chip-n">${n}</span></button>`;
+  const etat = (code, label) =>
+    `<button type="button" class="sm-chip${_smEtat === code ? ' sm-chip--on' : ''}" onclick="smSetEtat('${code}')">${label}</button>`;
+  return `<div class="sm-bar">
+    <div class="sm-chips">
+      ${chip('', 'Toutes', rows.length)}
+      ${_SM_PRIOS.map(p => chip(p.code, p.code === 'DORMANT' ? 'Dormants' : (p.code === 'VERIF' ? 'À vérifier' : p.code), rows.filter(r => r.prio === p.code).length)).join('')}
+    </div>
+    <div class="sm-chips">
+      ${etat('tous', 'Tout')}${etat('arempl', 'Fiche vierge')}${etat('encours', 'Commencée')}
+      ${etat('bloques', 'Bloquées')}${etat('complets', 'Complètes')}
+    </div>
+    <div class="sm-tools">
+      <input type="search" id="smSearch" class="sm-search" placeholder="Client, article, achat, blocage…"
+             value="${_smEsc(_smSearch)}" oninput="smSetSearch(this.value)">
+      <select class="sm-select" onchange="smSetCommercial(this.value)">
+        <option value="">Tous les commerciaux</option>
+        ${commerciaux.map(c => `<option value="${_smEsc(c)}"${_smCommercial === c ? ' selected' : ''}>${_smEsc(c)}</option>`).join('')}
+      </select>
+    </div>
+  </div>`;
+}
+
+function renderSuiviManuel(){
+  const host = document.getElementById('smContainer');
+  if (!host) return;
+  _smInjectStyle();
+  const toutes = _smRows();
+  const rows   = _smFiltrer(toutes);
+
+  const acts = document.getElementById('smTopActions');
+  if (acts) acts.innerHTML = `
+    <button type="button" class="sm-btn sm-btn--pri" onclick="printSuiviManuel(false)">Imprimer la feuille</button>
+    <button type="button" class="sm-btn" onclick="printSuiviManuel(true)" title="Sortir la feuille sans les saisies : des pointillés partout">Feuille vierge</button>
+    <button type="button" class="sm-btn" onclick="smActualiser()">Actualiser</button>`;
+
+  if (!toutes.length){
+    host.innerHTML = _smKpisHtml([]) + `<div class="sm-empty">
+      <div class="sm-empty-ic">☐</div>
+      <p class="sm-empty-t">Aucun dossier en cours</p>
+      <p class="sm-empty-s">La feuille se remplira dès qu'une commande sera en attente.</p></div>`;
+    return;
+  }
+
+  const corps = rows.length
+    ? `<div class="sm-tablewrap"><table class="sm-table">
+        <thead>
+          <tr class="sm-head-grp">
+            <th colspan="3" class="sm-g-auto">Dossier (auto &middot; POS du ${_smEsc(new Date().toLocaleDateString('fr-FR'))})</th>
+            <th colspan="2" class="sm-g-auto">Étape &amp; responsables (auto)</th>
+            <th class="sm-g-main">Traitement fichier</th>
+            <th colspan="4" class="sm-g-main">À remplir à la main</th>
+            <th class="sm-g-vide"></th>
+          </tr>
+          <tr>
+            <th style="width:62px">Priorité</th>
+            <th style="width:140px">Client</th>
+            <th style="width:190px">Articles</th>
+            <th style="width:96px">Étape actuelle</th>
+            <th style="width:200px">Responsables<span class="sm-th-s">auto POS</span></th>
+            <th style="width:150px">Fichier PAO<span class="sm-th-s">à remplir à la main</span></th>
+            <th style="width:62px">Suivi<span class="sm-th-s">à cocher</span></th>
+            <th style="width:175px">Achat<span class="sm-th-s">à cocher et à remplir</span></th>
+            <th style="width:135px">Blocage<span class="sm-th-s">motif au choix</span></th>
+            <th style="width:150px">Suivi dossier<span class="sm-th-s">à remplir à la main</span></th>
+            <th style="width:92px"></th>
+          </tr>
+        </thead>
+        <tbody>${rows.map(_smLigneHtml).join('')}</tbody>
+      </table></div>`
+    : `<div class="sm-empty"><div class="sm-empty-ic">🔍</div>
+       <p class="sm-empty-t">Aucun dossier ne correspond au filtre</p>
+       <p class="sm-empty-s">${toutes.length} dossier${toutes.length>1?'s':''} au total — élargissez la recherche.</p></div>`;
+
+  host.innerHTML = _smKpisHtml(toutes) + _smFiltresHtml(toutes)
+    + `<div class="sm-count">${rows.length} ligne${rows.length>1?'s':''} affichée${rows.length>1?'s':''} sur ${toutes.length}</div>`
+    + corps;
+}
+
+// Relecture explicite : un autre poste a pu remplir une fiche depuis l'ouverture
+// de la page. On relit AUSSI les dossiers et les tâches — la colonne
+// « Responsables » et l'étape courante en dépendent autant que la fiche.
+async function smActualiser(){
+  if (!APPS_SCRIPT_URL){ renderSuiviManuel(); return; }
+  try {
+    await Promise.all([loadDossiers(), _loadTachesQuietly(), _smLoadFromScript(),
+      loadCommandesFromScript(), loadLivEtatsFromScript()]);
+    _ensureDossierLinks();
+  } catch(e){}
+  renderSuiviManuel();
+  showToast('Suivi manuel actualisé');
+}
+
+function smSetPrio(c){ _smPrio = c; renderSuiviManuel(); }
+function smSetEtat(c){ _smEtat = c; renderSuiviManuel(); }
+function smSetCommercial(c){ _smCommercial = c; renderSuiviManuel(); }
+function smSetSearch(v){
+  _smSearch = v;
+  renderSuiviManuel();
+  const el = document.getElementById('smSearch');
+  if (el){ el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+}
+
+// ── Écriture ───────────────────────────────────────────────────────────────
+// Qui remplit : ceux qui ont la page. On n'ouvre pas la saisie à l'atelier —
+// la fiche nomme des gens et dit des blocages, c'est la main du responsable.
+function _smPeutRemplir(){
+  try { return _effectivePages(currentUser).includes('suivi-manuel'); } catch(e){ return false; }
+}
+function _smMoi(){ return (currentUser && (currentUser.label || currentUser.username)) || ''; }
+function _smAujourdhui(){ const d = new Date(); return d.toISOString().slice(0,10); }
+function _smMaintenant(){ return new Date().toLocaleTimeString('fr-FR', { hour:'2-digit', minute:'2-digit' }); }
+
+async function _smEnregistrer(fiche, message){
+  if (!_smPeutRemplir()){ showToast('Vous n\u2019avez pas le droit de remplir cette fiche', 'error'); return false; }
+  fiche.savedBy = _smMoi();
+  fiche.savedAt = new Date().toISOString();
+  // Optimiste : la ligne doit bouger sous les doigts, le Sheet suit.
+  const i = suivisManuels.findIndex(x => String(x.dossierId) === String(fiche.dossierId));
+  if (i >= 0) suivisManuels[i] = fiche; else suivisManuels.push(fiche);
+  renderSuiviManuel();
+  if (!APPS_SCRIPT_URL){ showToast('Hors connexion : la fiche n\u2019est pas partagée', 'error'); return false; }
+  try {
+    const r = await apiCall({ action:'saveSuiviManuel', suivi:fiche });
+    if (r && r.ok){ if (message) showToast(message); return true; }
+    showToast('Enregistrement refusé : ' + ((r && r.error) || 'réponse vide'), 'error');
+  } catch(e){
+    showToast('Enregistrement impossible : ' + (e && e.message ? e.message : 'réseau'), 'error');
+  }
+  return false;
+}
+
+// Cocher « Suivi » d'un clic : c'est le geste le plus fréquent de la feuille, il
+// ne mérite pas un modal. On horodate et on signe, sinon la case ne dit rien.
+async function smToggleSuivi(dossierId){
+  const f = JSON.parse(JSON.stringify(_smFiche(dossierId)));
+  f.suiviCoche = !f.suiviCoche;
+  if (f.suiviCoche){ f.suiviLe = new Date().toISOString(); f.suiviPar = _smMoi(); }
+  else { f.suiviLe = ''; f.suiviPar = ''; }
+  await _smEnregistrer(f, f.suiviCoche ? 'Suivi coché' : 'Suivi décoché');
+}
+
+function smOuvrir(dossierId){
+  _smEditId = dossierId;
+  const r = _smRows().find(x => x.id === dossierId);
+  const f = _smFiche(dossierId);
+  const host = document.getElementById('smModalBody');
+  if (!host) return;
+  const achats = _smAchats(f);
+  while (achats.length < 2) achats.push({ fait:false, texte:'' });
+
+  const champ = (id, label, val, type, ph) => `
+    <div class="sm-f">
+      <label for="${id}">${label}</label>
+      <input id="${id}" type="${type || 'text'}" value="${_smEsc(val || '')}" placeholder="${_smEsc(ph || '')}">
+    </div>`;
+
+  host.innerHTML = `
+    <div class="modal-title">Fiche de suivi manuel
+      <button class="modal-close" onclick="closeModal('smModal')" aria-label="Fermer">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="sm-ctx">
+      <div class="sm-ctx-ref">${_smEsc((r && r.numero) || f.numeroDossier || dossierId)} · ${_smEsc((r && r.client) || f.client || '')}</div>
+      <div class="sm-ctx-sub">${r ? _smEsc(r.articles.map(a => a.nom + ' ×' + a.qty).join(' · ') || '—') : ''}</div>
+      ${r ? `<div class="sm-ctx-sub">Étape : <b>${_smEsc(r.etapeLabel)}</b> · Priorité <b>${_smEsc(r.prio)}</b>${r.ech ? ' · échéance ' + _smEsc(_dispDate(r.ech) || r.ech) : ' · sans échéance'}</div>` : ''}
+    </div>
+
+    <div class="sm-grp">
+      <div class="sm-grp-t">Fichier PAO reçu
+        <button type="button" class="sm-mini" onclick="smRemplirMaintenant('pao')">Maintenant · moi</button></div>
+      <div class="sm-grid">
+        ${champ('smPaoRecuLe', 'Reçu le', f.paoRecuLe, 'date')}
+        ${champ('smPaoHeure', 'Heure', f.paoHeure, 'time')}
+        ${champ('smPaoPar', 'Par', f.paoPar, 'text', 'Qui a reçu le fichier')}
+        ${champ('smPaoVisa', 'Signature / visa', f.paoVisa, 'text', 'Initiales ou nom')}
+      </div>
+    </div>
+
+    <div class="sm-grp">
+      <div class="sm-grp-t">Suivi</div>
+      <label class="sm-switch">
+        <input type="checkbox" id="smSuiviCoche"${f.suiviCoche ? ' checked' : ''}>
+        <span>Dossier pris en main${f.suiviPar ? ' — coché par ' + _smEsc(f.suiviPar) : ''}</span>
+      </label>
+    </div>
+
+    <div class="sm-grp">
+      <div class="sm-grp-t">Achat
+        <button type="button" class="sm-mini" onclick="smAjouterAchat()">+ une ligne</button></div>
+      <div id="smAchatsList">${achats.map((a, i) => _smAchatLigneHtml(a, i)).join('')}</div>
+    </div>
+
+    <div class="sm-grp">
+      <div class="sm-grp-t">Blocage</div>
+      <select id="smBlocage" class="sm-sel">
+        <option value="">Aucun blocage</option>
+        ${_SM_BLOCAGES.map(b => `<option value="${_smEsc(b)}"${f.blocage === b ? ' selected' : ''}>${_smEsc(b)}</option>`).join('')}
+      </select>
+      <textarea id="smBlocageDetail" rows="2" style="margin-top:8px"
+        placeholder="Précision (facultatif) : quelle fourniture, quelle machine, qui relancer…">${_smEsc(f.blocageDetail)}</textarea>
+    </div>
+
+    <div class="sm-grp">
+      <div class="sm-grp-t">Dossier reçu
+        <button type="button" class="sm-mini" onclick="smRemplirMaintenant('dos')">Maintenant · moi</button></div>
+      <div class="sm-grid">
+        ${champ('smDosRecuLe', 'Reçu le', f.dosRecuLe, 'date')}
+        ${champ('smDosHeure', 'Heure', f.dosHeure, 'time')}
+        ${champ('smDosPar', 'Par', f.dosPar, 'text', 'Qui a reçu le dossier')}
+        ${champ('smDosVisa', 'Signature / visa', f.dosVisa, 'text', 'Initiales ou nom')}
+      </div>
+    </div>
+
+    <div class="sm-grp">
+      <div class="sm-grp-t">Remarques</div>
+      <textarea id="smRemarques" rows="2" placeholder="Libre — ce que la feuille papier portait en marge">${_smEsc(f.remarques)}</textarea>
+    </div>
+
+    ${f.savedAt ? `<div class="sm-saved">Dernière saisie : ${_smEsc(f.savedBy || '—')} · ${_smEsc(new Date(f.savedAt).toLocaleString('fr-FR'))}</div>` : ''}
+
+    <div class="sm-actions">
+      <button type="button" class="sm-btn" onclick="printSuiviManuelFiche('${_smEsc(dossierId)}')">Imprimer la fiche</button>
+      <div style="flex:1"></div>
+      <button type="button" class="sm-btn" onclick="closeModal('smModal')">Annuler</button>
+      <button type="button" class="sm-btn sm-btn--pri" onclick="smSauver()">Enregistrer</button>
+    </div>`;
+  openModal('smModal');
+}
+
+function _smAchatLigneHtml(a, i){
+  return `<div class="sm-ach-row" data-i="${i}">
+    <input type="checkbox" class="sm-ach-ok"${a.fait ? ' checked' : ''} title="Achat effectué">
+    <input type="text" class="sm-ach-txt" value="${_smEsc(a.texte || '')}" placeholder="Article à acheter, quantité, fournisseur…">
+  </div>`;
+}
+
+function smAjouterAchat(){
+  const l = document.getElementById('smAchatsList');
+  if (!l) return;
+  const i = l.querySelectorAll('.sm-ach-row').length;
+  l.insertAdjacentHTML('beforeend', _smAchatLigneHtml({ fait:false, texte:'' }, i));
+}
+
+// Raccourci de saisie : la réception se note au moment où elle a lieu, par celui
+// qui est devant l'écran. Trois champs d'un coup, sans quitter le clavier.
+function smRemplirMaintenant(bloc){
+  const p = bloc === 'pao' ? 'smPao' : 'smDos';
+  const set = (suf, v) => { const el = document.getElementById(p + suf); if (el && !el.value) el.value = v; };
+  set('RecuLe', _smAujourdhui());
+  set('Heure',  _smMaintenant());
+  set('Par',    _smMoi());
+  set('Visa',   _smMoi());
+}
+
+async function smSauver(){
+  if (!_smEditId) return;
+  const v = id => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+  const f = JSON.parse(JSON.stringify(_smFiche(_smEditId)));
+  const etaitCoche = !!f.suiviCoche;
+
+  f.paoRecuLe = v('smPaoRecuLe'); f.paoHeure = v('smPaoHeure');
+  f.paoPar    = v('smPaoPar');    f.paoVisa  = v('smPaoVisa');
+  f.dosRecuLe = v('smDosRecuLe'); f.dosHeure = v('smDosHeure');
+  f.dosPar    = v('smDosPar');    f.dosVisa  = v('smDosVisa');
+  f.blocage   = v('smBlocage');   f.blocageDetail = v('smBlocageDetail');
+  f.remarques = v('smRemarques');
+
+  const coche = !!(document.getElementById('smSuiviCoche') || {}).checked;
+  f.suiviCoche = coche;
+  if (coche && !etaitCoche){ f.suiviLe = new Date().toISOString(); f.suiviPar = _smMoi(); }
+  if (!coche){ f.suiviLe = ''; f.suiviPar = ''; }
+
+  f.achats = [...document.querySelectorAll('#smAchatsList .sm-ach-row')].map(row => ({
+    fait:  !!row.querySelector('.sm-ach-ok').checked,
+    texte: row.querySelector('.sm-ach-txt').value.trim()
+  })).filter(a => a.texte || a.fait);
+
+  const ok = await _smEnregistrer(f, 'Fiche enregistrée');
+  if (ok) closeModal('smModal');
+}
+
+// ── Impression : la feuille du classeur, à l'identique ─────────────────────
+// `vierge` sort la feuille SANS les saisies : c'est elle qu'on emmène à l'atelier
+// pour la remplir au stylo. Sans l'option, on imprime ce qui est déjà noté, avec
+// des pointillés là où il reste à écrire — une fiche à moitié remplie reste
+// utilisable sur le terrain.
+const _SM_BLANC = '\u2026\u2026\u2026\u2026\u2026\u2026\u2026\u2026';
+
+function _smRecuPrint(le, heure, par, visa, vierge){
+  const l = (lab, v) => `<div>${lab} : ${(!vierge && v) ? '<b>' + _smEsc(v) + '</b>' : _SM_BLANC}</div>`;
+  return '<div class="p-recu">'
+    + l('Reçu le', le ? (_dispDate(le) || le) : '')
+    + l('Heure', heure) + l('Par', par) + l('Signature', visa)
+    + '</div>';
+}
+
+function _smPrintHtml(rows, vierge){
+  const lignes = rows.map(r => {
+    const f = r.fiche;
+    const ach = (() => {
+      const liste = vierge ? [] : r.achats.slice();
+      const out = [];
+      for (let i = 0; i < Math.max(2, liste.length); i++){
+        const a = liste[i];
+        out.push(`<div class="p-ach">${a && a.fait ? '☒' : '☐'}&nbsp; ${i+1}- ${a && a.texte ? _smEsc(a.texte) : _SM_BLANC + _SM_BLANC}</div>`);
+      }
+      return out.join('');
+    })();
+    return `<tr class="${r.urgent ? 'p-urg' : ''}">
+      <td class="p-c"><b>${_smEsc(r.prio)}</b>${r.urgent ? '<div class="p-urgtag">URGENT</div>' : ''}</td>
+      <td><b>${_smEsc(r.client)}</b><div class="p-ref">${_smEsc(r.numero)}</div></td>
+      <td>${r.articles.map(a => _smEsc(a.nom) + ' ×' + a.qty).join('<br>') || '—'}</td>
+      <td class="p-c">${_smEsc(r.etapeLabel)}</td>
+      <td class="p-resp">${r.responsables.map(l => '<div><b>' + _smEsc(l.pole) + '</b> : ' + _smEsc(l.gens.join(', ')) + '</div>').join('') || '—'}</td>
+      <td>${_smRecuPrint(f.paoRecuLe, f.paoHeure, f.paoPar, f.paoVisa, vierge)}</td>
+      <td class="p-c p-box">${(!vierge && f.suiviCoche) ? '☒' : '☐'}</td>
+      <td>${ach}</td>
+      <td>${(!vierge && (r.blocage || r.blocageDetail))
+        ? ((r.blocage ? '<b>' + _smEsc(r.blocage) + '</b>' : '')
+           + (r.blocageDetail ? (r.blocage ? '<br>' : '') + _smEsc(r.blocageDetail) : ''))
+        : (_SM_BLANC + '<br>' + _SM_BLANC)}</td>
+      <td>${_smRecuPrint(f.dosRecuLe, f.dosHeure, f.dosPar, f.dosVisa, vierge)}</td>
+    </tr>`;
+  }).join('');
+
+  return `<style>
+    @page{size:A4 landscape;margin:7mm}
+    body{font-family:'DM Sans',Arial,sans-serif;color:#1c1917;margin:0;padding:0}
+    h1{font-size:14pt;margin:0 0 2px;color:#1a4a3a}
+    .sub{font-size:8.5pt;color:#78716c;margin:0 0 8px}
+    table{width:100%;border-collapse:collapse;font-size:7.5pt;table-layout:fixed}
+    thead{display:table-header-group}
+    th{background:#1a4a3a;color:#fff;text-align:left;padding:4px 5px;font-size:7pt;
+       text-transform:uppercase;letter-spacing:.04em;border:1px solid #1a4a3a}
+    th.grp{background:#e8834a;border-color:#e8834a;text-align:center;font-size:7.5pt}
+    th.grp-auto{background:#153d30;border-color:#153d30;text-align:center;font-size:7.5pt}
+    .th-s{display:block;font-weight:400;text-transform:none;letter-spacing:0;font-size:6pt;opacity:.8;margin-top:1px}
+    td{border:1px solid #b8b4ae;padding:4px 5px;vertical-align:top;word-wrap:break-word}
+    tr{page-break-inside:avoid}
+    .p-c{text-align:center}
+    .p-ref{font-size:6.5pt;color:#78716c}
+    .p-resp{font-size:6.5pt;line-height:1.3}
+    .p-recu{font-size:6.5pt;line-height:1.45}
+    .p-ach{font-size:6.5pt;line-height:1.5;margin-bottom:1px}
+    .p-box{font-size:14pt;line-height:1}
+    .p-urg td{border-color:#dc2626}
+    .p-urgtag{font-size:6pt;font-weight:800;color:#dc2626;border:1px solid #dc2626;border-radius:3px;padding:0 2px;margin-top:2px}
+    .foot{margin-top:8px;font-size:7pt;color:#78716c}
+  </style>
+  <h1>Suivi manuel des dossiers — FOREVER MG</h1>
+  <p class="sub">${rows.length} dossier${rows.length>1?'s':''} · édité le ${new Date().toLocaleDateString('fr-FR')} à ${new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}${vierge ? ' · feuille vierge, à remplir à la main' : ' · saisies du POS reprises, pointillés = reste à remplir'}</p>
+  <table>
+    <colgroup>
+      <col style="width:14mm"><col style="width:26mm"><col style="width:40mm"><col style="width:20mm">
+      <col style="width:40mm"><col style="width:32mm"><col style="width:10mm"><col style="width:34mm">
+      <col style="width:22mm"><col style="width:32mm">
+    </colgroup>
+    <thead>
+      <tr><th class="grp-auto" colspan="3">Dossier (auto &middot; POS du ${new Date().toLocaleDateString('fr-FR')})</th>
+          <th class="grp-auto" colspan="2">Étape &amp; responsables (auto)</th>
+          <th class="grp">Traitement fichier</th>
+          <th class="grp" colspan="4">À remplir à la main</th></tr>
+      <tr><th>Priorité</th><th>Client</th><th>Articles</th>
+          <th>Étape actuelle</th><th>Responsables<span class="th-s">auto POS</span></th>
+          <th>Fichier PAO<span class="th-s">à remplir à la main</span></th>
+          <th>Suivi<span class="th-s">à cocher</span></th>
+          <th>Achat<span class="th-s">à cocher et à remplir</span></th>
+          <th>Blocage<span class="th-s">motif</span></th>
+          <th>Suivi dossier<span class="th-s">à remplir à la main</span></th></tr>
+    </thead>
+    <tbody>${lignes || '<tr><td colspan="10" style="text-align:center;padding:14px">Aucun dossier.</td></tr>'}</tbody>
+  </table>
+  <p class="foot">Les colonnes de gauche sortent du POS. Les cinq colonnes de droite se remplissent à la main, puis se reportent dans « Suivi manuel » pour que tous les postes les voient.</p>`;
+}
+
+function printSuiviManuel(vierge){
+  const rows = _smFiltrer(_smRows());
+  if (!rows.length){ showToast('Rien à imprimer avec ce filtre', 'error'); return; }
+  const w = window.open('', '_blank', 'width=1100,height=760');
+  if (!w){ showToast('Autorisez les popups pour imprimer', 'error'); return; }
+  w.document.write(`<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
+    <title>Suivi manuel — FOREVER MG</title>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    </head><body>${_smPrintHtml(rows, !!vierge)}
+    <script>window.onload=()=>window.print();<\/script></body></html>`);
+  w.document.close();
+}
+
+// Fiche d'un seul dossier, en A4 portrait : c'est celle qu'on agrafe au dossier
+// physique. Mêmes blocs que la feuille, mais au format d'un document à signer.
+function printSuiviManuelFiche(dossierId){
+  const r = _smRows().find(x => x.id === dossierId);
+  if (!r){ showToast('Dossier introuvable', 'error'); return; }
+  const f = r.fiche;
+  const achats = r.achats.slice();
+  while (achats.length < 4) achats.push({ fait:false, texte:'' });
+  const bloc = (titre, le, heure, par, visa) => `
+    <div class="fb"><div class="fb-t">${titre}</div>
+      <div class="fb-g">
+        <div>Reçu le : ${le ? '<b>' + _smEsc(_dispDate(le) || le) + '</b>' : _SM_BLANC}</div>
+        <div>Heure : ${heure ? '<b>' + _smEsc(heure) + '</b>' : _SM_BLANC}</div>
+        <div>Par : ${par ? '<b>' + _smEsc(par) + '</b>' : _SM_BLANC}</div>
+        <div>Signature : ${visa ? '<b>' + _smEsc(visa) + '</b>' : _SM_BLANC}</div>
+      </div></div>`;
+
+  const html = `<style>
+    @page{size:A4 portrait;margin:14mm}
+    body{font-family:'DM Sans',Arial,sans-serif;color:#1c1917;margin:0}
+    h1{font-size:16pt;margin:0 0 2px;color:#1a4a3a}
+    .sub{font-size:9pt;color:#78716c;margin:0 0 14px}
+    .hd{border:1.5px solid #1a4a3a;border-radius:6px;padding:10px 12px;margin-bottom:14px}
+    .hd .cli{font-size:14pt;font-weight:700}
+    .hd .ref{font-size:9pt;color:#78716c}
+    .hd .ligne{font-size:9.5pt;margin-top:5px}
+    .urg{display:inline-block;font-size:10pt;font-weight:800;color:#dc2626;border:2px solid #dc2626;
+         border-radius:4px;padding:1px 6px;margin-bottom:5px}
+    .fb{border:1px solid #b8b4ae;border-radius:5px;padding:9px 11px;margin-bottom:11px}
+    .fb-t{font-size:8pt;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:#1a4a3a;margin-bottom:6px}
+    .fb-g{display:grid;grid-template-columns:1fr 1fr;gap:7px 18px;font-size:9.5pt;line-height:1.7}
+    .ach{font-size:9.5pt;line-height:1.9}
+    .lignevide{border-bottom:1px dotted #78716c;display:inline-block;min-width:60%}
+    .foot{margin-top:16px;font-size:8pt;color:#78716c;border-top:1px solid #e5e3df;padding-top:8px}
+  </style>
+  <h1>Fiche de suivi manuel</h1>
+  <p class="sub">FOREVER MG · éditée le ${new Date().toLocaleDateString('fr-FR')} à ${new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}</p>
+  <div class="hd">
+    ${r.urgent ? '<div class="urg">URGENT</div>' : ''}
+    <div class="cli">${_smEsc(r.client)}</div>
+    <div class="ref">${_smEsc(r.numero)} · priorité ${_smEsc(r.prio)}${r.ech ? ' · échéance ' + _smEsc(_dispDate(r.ech) || r.ech) : ' · sans échéance'}</div>
+    <div class="ligne"><b>Articles :</b> ${_smEsc(r.articles.map(a => a.nom + ' ×' + a.qty).join(' · ')) || '—'}</div>
+    <div class="ligne"><b>Étape actuelle :</b> ${_smEsc(r.etapeLabel)}</div>
+    <div class="ligne"><b>Responsables :</b> ${r.responsables.map(l => _smEsc(l.pole) + ' : ' + _smEsc(l.gens.join(', '))).join(' — ') || '—'}</div>
+  </div>
+  ${bloc('Fichier PAO reçu', f.paoRecuLe, f.paoHeure, f.paoPar, f.paoVisa)}
+  <div class="fb"><div class="fb-t">Suivi</div>
+    <div style="font-size:11pt">${f.suiviCoche ? '☒' : '☐'} Dossier pris en main${f.suiviPar ? ' — <b>' + _smEsc(f.suiviPar) + '</b>' : ''}</div></div>
+  <div class="fb"><div class="fb-t">Achat</div>
+    ${achats.map((a, i) => `<div class="ach">${a.fait ? '☒' : '☐'}&nbsp; ${i+1}- ${a.texte ? '<b>' + _smEsc(a.texte) + '</b>' : '<span class="lignevide"></span>'}</div>`).join('')}</div>
+  <div class="fb"><div class="fb-t">Blocage</div>
+    <div class="ach">${(r.blocage || r.blocageDetail)
+      ? ((r.blocage ? '<b>' + _smEsc(r.blocage) + '</b>' : '')
+         + (r.blocageDetail ? (r.blocage ? '<br>' : '') + _smEsc(r.blocageDetail) : ''))
+      : _SM_BLOCAGES.map(b => '☐ ' + _smEsc(b)).join('&nbsp;&nbsp; ')
+        + '<br><span class="lignevide" style="min-width:90%"></span>'}</div></div>
+  ${bloc('Dossier reçu', f.dosRecuLe, f.dosHeure, f.dosPar, f.dosVisa)}
+  ${f.remarques ? `<div class="fb"><div class="fb-t">Remarques</div><div class="ach">${_smEsc(f.remarques)}</div></div>` : ''}
+  <p class="foot">Fiche remplie à la main puis reportée dans le POS, page « Suivi manuel » — c'est là que tous les postes la lisent.${f.savedAt ? ' Dernière saisie : ' + _smEsc(f.savedBy || '—') + ' · ' + _smEsc(new Date(f.savedAt).toLocaleString('fr-FR')) + '.' : ''}</p>`;
+
+  const w = window.open('', '_blank', 'width=900,height=760');
+  if (!w){ showToast('Autorisez les popups pour imprimer', 'error'); return; }
+  w.document.write(`<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
+    <title>Fiche suivi manuel — ${_smEsc(r.numero)}</title>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    </head><body>${html}<script>window.onload=()=>window.print();<\/script></body></html>`);
+  w.document.close();
+}
+
+// ── Style ──────────────────────────────────────────────────────────────────
+function _smInjectStyle(){
+  if (document.getElementById('sm-style')) return;
+  const st = document.createElement('style');
+  st.id = 'sm-style';
+  st.textContent = `
+  .sm-kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:14px}
+  .sm-kpi{border:1px solid var(--color-border,#e5e3df);border-radius:14px;padding:13px 15px;
+    background:var(--color-surface,#fff)}
+  .sm-kpi-v{font-size:27px;font-weight:800;line-height:1;color:var(--k,#1c1917);font-variant-numeric:tabular-nums}
+  .sm-kpi-t{font-size:10.5px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--k,#78716c);margin-top:6px}
+  .sm-kpi-s{font-size:11px;line-height:1.35;color:var(--color-text-muted,#a8a29e);margin-top:4px}
+  .sm-kpi--p1{--k:#b91c1c;background:#fdeaea;border-color:#f0b4b4}
+  .sm-kpi--p2{--k:#c2410c}
+  .sm-kpi--todo{--k:#b45309}
+  .sm-kpi--bloc{--k:#7c3aed}
+  .sm-kpi--ach{--k:#d97706}
+
+  .sm-bar{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;margin-bottom:10px}
+  .sm-chips{display:flex;gap:6px;flex-wrap:wrap}
+  .sm-chip{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border-radius:99px;
+    border:1px solid var(--color-border,#e5e3df);background:var(--color-surface,#fff);
+    color:var(--color-text-secondary,#78716c);font-size:12.5px;font-weight:600;cursor:pointer;transition:.15s}
+  .sm-chip:hover{background:#f5f4f2}
+  .sm-chip--on{background:#1a4a3a;border-color:#1a4a3a;color:#fff}
+  .sm-chip-n{font-size:11px;font-weight:700;opacity:.75}
+  .sm-tools{display:flex;gap:8px;margin-left:auto}
+  .sm-search,.sm-select{padding:7px 11px;border:1px solid var(--color-border,#e5e3df);border-radius:9px;
+    font-size:13px;font-family:inherit;background:#fff;color:var(--color-text-primary,#1c1917)}
+  .sm-search{min-width:230px}
+  .sm-search:focus,.sm-select:focus{outline:none;border-color:#1a4a3a;box-shadow:0 0 0 3px rgba(26,74,58,.12)}
+  .sm-count{font-size:12px;color:var(--color-text-muted,#a8a29e);margin:0 0 8px 2px}
+
+  .sm-tablewrap{overflow-x:auto;border:1px solid var(--color-border,#e5e3df);border-radius:14px;background:#fff}
+  table.sm-table{width:100%;border-collapse:collapse;font-size:12.5px;min-width:1500px}
+  .sm-table thead th{position:sticky;top:0;background:#fafaf9;border-bottom:1px solid #e5e3df;
+    text-align:left;font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;
+    color:#78716c;padding:8px 9px;z-index:2}
+  .sm-table tr.sm-head-grp th{background:#1a4a3a;color:#fff;text-align:center;font-size:10.5px;
+    letter-spacing:.07em;top:0;border-bottom:none}
+  .sm-table thead tr:nth-child(2) th{top:29px}
+  .sm-table td{border-bottom:1px solid #f5f4f2;padding:8px 9px;vertical-align:top;color:#1c1917}
+  .sm-table tbody tr:hover{background:#fafaf9}
+  .sm-table tr.sm-tr--vide td{background:#fffdf7}
+  .sm-table tr.sm-tr--vide:hover td{background:#fdf8ec}
+  .sm-table tr.sm-tr--bloc td{box-shadow:inset 3px 0 0 #7c3aed}
+  .sm-c{text-align:center}
+  .sm-prio{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:800}
+  .sm-urg{font-size:9px;font-weight:800;color:#dc2626;margin-top:3px;letter-spacing:.08em}
+  .sm-ref{font-weight:700;font-size:12px}
+  .sm-cli{font-size:12.5px;color:#44403c}
+  .sm-ech{font-size:10.5px;color:#78716c;margin-top:2px}
+  .sm-ech--no{color:#7c3aed}
+  .sm-art{font-size:12px;line-height:1.5}
+  .sm-etape{display:inline-block;padding:2px 8px;border-radius:7px;background:#f5f4f2;color:#44403c;
+    font-size:11.5px;font-weight:600}
+  .sm-enliv{font-size:10px;color:#c2410c;font-weight:700;margin-top:3px}
+  .sm-resp{font-size:11px;line-height:1.45;color:#57534e}
+  .sm-resp-p{font-weight:700;color:#1a4a3a}
+  .sm-recu{font-size:11.5px;line-height:1.5;color:#1c1917}
+  .sm-todo{font-size:11px;color:#b45309;background:#fef3c7;padding:1px 7px;border-radius:99px;font-weight:600}
+  .sm-dash{color:#d6d3d1}
+  .sm-ach{margin:0;padding:0;list-style:none;font-size:11.5px;line-height:1.55}
+  .sm-ach li{white-space:normal}
+  .sm-ach--ok{color:#16a34a;text-decoration:line-through}
+  .sm-bloc{display:inline-block;font-size:11px;font-weight:700;color:#6d28d9;background:#ede9fe;
+    padding:2px 8px;border-radius:99px;line-height:1.3}
+  .sm-bloc-d{font-size:11px;color:#57534e;line-height:1.4;margin-top:3px}
+  .sm-th-s{display:block;font-weight:500;text-transform:none;letter-spacing:0;font-size:9.5px;
+    color:#a8a29e;margin-top:2px}
+  .sm-table tr.sm-head-grp th.sm-g-auto{background:#1a4a3a}
+  .sm-table tr.sm-head-grp th.sm-g-main{background:#e8834a}
+  .sm-table tr.sm-head-grp th.sm-g-vide{background:#fafaf9;border-bottom:1px solid #e5e3df}
+  .sm-sel{width:100%;padding:7px 10px;border:1px solid var(--color-border,#e5e3df);border-radius:8px;
+    font-size:13px;font-family:inherit;background:#fff;color:#1c1917}
+  .sm-sel:focus{outline:none;border-color:#1a4a3a;box-shadow:0 0 0 3px rgba(26,74,58,.12)}
+  .sm-sub{font-size:10px;color:#78716c;margin-top:3px}
+  .sm-check{width:26px;height:26px;border-radius:7px;border:1.5px solid #d6d3d1;background:#fff;
+    cursor:pointer;font-size:15px;font-weight:800;color:#16a34a;line-height:1;transition:.15s}
+  .sm-check:hover{border-color:#1a4a3a}
+  .sm-check--on{background:#dcfce7;border-color:#16a34a}
+  .sm-btn{display:inline-flex;align-items:center;gap:5px;padding:6px 11px;border-radius:8px;
+    border:1px solid var(--color-border,#e5e3df);background:#fff;color:#57534e;font-size:12px;
+    font-weight:600;cursor:pointer;font-family:inherit;transition:.15s}
+  .sm-btn:hover{background:#f5f4f2}
+  .sm-btn--pri{background:#1a4a3a;border-color:#1a4a3a;color:#fff}
+  .sm-btn--pri:hover{background:#153d30}
+  .sm-btn--fill{background:#e8834a;border-color:#e8834a;color:#fff;margin-bottom:4px}
+  .sm-btn--fill:hover{background:#d4723b}
+
+  .sm-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;
+    padding:56px 24px;text-align:center;border:1px solid var(--color-border,#e5e3df);
+    border-radius:14px;background:#fff}
+  .sm-empty-ic{width:48px;height:48px;border-radius:13px;background:#f5f4f2;display:grid;place-items:center;
+    font-size:22px;color:#a8a29e;margin-bottom:12px}
+  .sm-empty-t{font-size:14px;font-weight:600;color:#78716c;margin:0}
+  .sm-empty-s{font-size:12px;color:#a8a29e;margin:3px 0 0}
+
+  #smModal .modal{width:620px}
+  .sm-ctx{padding:11px 13px;background:#e8f4f0;border-radius:10px;margin-bottom:16px}
+  .sm-ctx-ref{font-size:14px;font-weight:700;color:#1a4a3a}
+  .sm-ctx-sub{font-size:12px;color:#57534e;margin-top:3px;line-height:1.45}
+  .sm-grp{border:1px solid var(--color-border,#e5e3df);border-radius:11px;padding:11px 13px;margin-bottom:12px}
+  .sm-grp-t{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:10.5px;
+    font-weight:800;text-transform:uppercase;letter-spacing:.06em;color:#1a4a3a;margin-bottom:9px}
+  .sm-mini{padding:3px 9px;border-radius:99px;border:1px solid #e8834a;background:#fdf0e8;color:#c2410c;
+    font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;text-transform:none;letter-spacing:0}
+  .sm-mini:hover{background:#fbe3d4}
+  .sm-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px 12px}
+  .sm-f label{display:block;font-size:11.5px;font-weight:600;color:#57534e;margin-bottom:3px}
+  .sm-f input,#smModal textarea{width:100%;padding:7px 10px;border:1px solid var(--color-border,#e5e3df);
+    border-radius:8px;font-size:13px;font-family:inherit;background:#fff;color:#1c1917;box-sizing:border-box}
+  .sm-f input:focus,#smModal textarea:focus{outline:none;border-color:#1a4a3a;box-shadow:0 0 0 3px rgba(26,74,58,.12)}
+  #smModal textarea{resize:vertical}
+  .sm-switch{display:flex;align-items:center;gap:9px;font-size:13px;color:#1c1917;cursor:pointer}
+  .sm-switch input{width:17px;height:17px;accent-color:#1a4a3a;cursor:pointer}
+  .sm-ach-row{display:flex;align-items:center;gap:9px;margin-bottom:7px}
+  .sm-ach-row input[type=checkbox]{width:17px;height:17px;accent-color:#16a34a;flex:none;cursor:pointer}
+  .sm-ach-row .sm-ach-txt{flex:1;padding:7px 10px;border:1px solid var(--color-border,#e5e3df);
+    border-radius:8px;font-size:13px;font-family:inherit;background:#fff;color:#1c1917}
+  .sm-ach-row .sm-ach-txt:focus{outline:none;border-color:#1a4a3a;box-shadow:0 0 0 3px rgba(26,74,58,.12)}
+  .sm-saved{font-size:11px;color:#a8a29e;margin:-4px 0 12px 2px}
+  .sm-actions{display:flex;align-items:center;gap:9px;margin-top:4px}
+
+  @media (max-width:1100px){
+    .sm-kpis{grid-template-columns:repeat(2,1fr)}
+    .sm-tools{margin-left:0;width:100%}
+    .sm-search{flex:1;min-width:0}
+    #smModal .modal{width:95vw}
+    .sm-grid{grid-template-columns:1fr}
+  }`;
+  document.head.appendChild(st);
 }
