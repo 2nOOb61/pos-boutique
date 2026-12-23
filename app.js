@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '274 · 2026-12-23';
+const APP_VERSION = '275 · 2026-12-23';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -35713,6 +35713,11 @@ function _smRows(){
       etapeCode:etape, etapeLabel:_smEtapeLabel(etape),
       responsables:_smResponsables(r0.dt, brut, comm(d)),
       nonAttribue:_smNonAttribue(brut),
+      // Les tâches NOMMÉES du dossier, gardées telles quelles : la feuille les
+      // regroupe par dossier, la fiche d'ouvrier les regroupe par personne. Même
+      // source (`_smBrutTaches` : l'index complet, pas les 500 dernières), donc
+      // les deux rendus ne peuvent pas se contredire.
+      travaux:(Array.isArray(brut) ? brut : []).filter(t => String((t && t.operateur) || '').trim()),
       prio:prio.code, ech:prio.ech, jours:prio.jours, enLiv,
       urgent:r0.urgent, done:r0.done,
       srcKey:_dossierSourceKey(d) || ('dossier:' + d.id),
@@ -35965,10 +35970,27 @@ function renderSuiviManuel(){
   const toutes = _smRows();
   const rows   = _smFiltrer(toutes);
 
+  // Deux rendus du MÊME périmètre et des MÊMES filtres : par dossier (où en est
+  // cette commande) et par ouvrier (ce que cet homme a à faire). Les boutons
+  // d'impression suivent la vue affichée, pour qu'on ne sorte jamais la feuille
+  // d'un autre écran que celui qu'on regarde.
   const acts = document.getElementById('smTopActions');
   if (acts) acts.innerHTML = `
+    <div class="sm-vues">
+      <button type="button" class="sm-vue${_smVue === 'feuille' ? ' sm-vue--on' : ''}"
+              onclick="smSetVue('feuille')">Par dossier</button>
+      <button type="button" class="sm-vue${_smVue === 'ouvriers' ? ' sm-vue--on' : ''}"
+              onclick="smSetVue('ouvriers')">Par ouvrier</button>
+    </div>
+    ` + (_smVue === 'ouvriers' ? `
+    <button type="button" class="sm-btn sm-btn--pri" onclick="printFichesOuvriers()"
+            title="Une page A4 par ouvrier : ses travaux, et les colonnes à remplir au stylo">Imprimer toutes les fiches</button>
+    <button type="button" class="sm-btn${_smFicheOuvre ? ' sm-btn--on' : ''}" onclick="smToggleFinies()"
+            title="Par défaut la fiche ne porte que les travaux non pointés : un travail déjà terminé n’a rien à faire remplir">Également les travaux pointés</button>`
+    : `
     <button type="button" class="sm-btn sm-btn--pri" onclick="printSuiviManuel(false)">Imprimer la feuille</button>
-    <button type="button" class="sm-btn" onclick="printSuiviManuel(true)" title="Sortir la feuille sans les saisies : des pointillés partout">Feuille vierge</button>
+    <button type="button" class="sm-btn" onclick="printSuiviManuel(true)" title="Sortir la feuille sans les saisies : des pointillés partout">Feuille vierge</button>`)
+    + `
     <button type="button" class="sm-btn" onclick="smActualiser()">Actualiser</button>`;
 
   if (!toutes.length){
@@ -35979,7 +36001,9 @@ function renderSuiviManuel(){
     return;
   }
 
-  const corps = rows.length
+  const corps = (_smVue === 'ouvriers')
+    ? _smOuvriersHtml(rows)
+    : rows.length
     ? `<div class="sm-tablewrap"><table class="sm-table">
         <thead>
           <tr class="sm-head-grp">
@@ -36013,10 +36037,11 @@ function renderSuiviManuel(){
   // Un filtre de date écarte en silence les dossiers sans échéance. On le dit.
   const sansEch = (labDate && _smDate.mode !== 'sansdate') ? toutes.filter(r => !r.ech).length : 0;
   host.innerHTML = _smKpisHtml(toutes) + _smFiltresHtml(toutes)
-    + `<div class="sm-count">${rows.length} ligne${rows.length>1?'s':''} affichée${rows.length>1?'s':''} sur ${toutes.length}`
+    + ((_smVue === 'ouvriers') ? '' :
+      `<div class="sm-count">${rows.length} ligne${rows.length>1?'s':''} affichée${rows.length>1?'s':''} sur ${toutes.length}`
       + (labDate ? ` &middot; <b class="sm-count-f">${_smEsc(labDate)}</b>` : '')
       + (sansEch ? ` &middot; ${sansEch} dossier${sansEch>1?'s':''} sans échéance, hors de ce filtre` : '')
-      + `</div>`
+      + `</div>`)
     + corps;
 }
 
@@ -36418,6 +36443,328 @@ function printSuiviManuelFiche(dossierId){
   w.document.close();
 }
 
+
+/* ════════════════════════════════════════════════════════════════════════════
+   FICHE DE TRAVAUX PAR OUVRIER — le papier de ceux qui n'ont pas le POS
+   ════════════════════════════════════════════════════════════════════════════
+   La feuille « Suivi manuel » est rangée PAR DOSSIER : elle répond à « où en est
+   cette commande ». Elle ne répond pas à « qu'est-ce que Rodin a à faire, et
+   qu'a-t-il fait ». Or l'atelier n'a pas d'ordinateur : treize finisseurs, un
+   machiniste et cinq graphistes travaillent sur des travaux que le POS connaît,
+   mais qu'eux ne lisent nulle part.
+
+   Cette fiche-ci est donc le MÊME objet que la feuille, tourné de 90° : une page
+   par personne, ses travaux à gauche (sortis du POS), et à droite les colonnes
+   qu'il remplit au stylo — date, heure de début, heure de fin, quantité faite,
+   QUI A TRAVAILLÉ AVEC LUI, et son visa. Le responsable la ressaisit ensuite,
+   ou l'agrafe telle quelle : c'est la trace, et aujourd'hui il n'y en a aucune.
+
+   ⚠️ AUCUN DÉLAI SUR CETTE FICHE. Elle part dans les mains de l'atelier, donc
+   ni la date de production ni la date promise au client n'y figurent (décision
+   du 16/12/2026, cf. `_voitDelais`). Ce qui la remplace : la PRIORITÉ (P1/P2/P3)
+   et la mention URGENT, qui disent quoi faire d'abord sans donner d'horizon.
+   L'échéance de la tâche elle-même serait permise — mais elle n'est posée sur
+   AUCUNE des 363 tâches ouvertes mesurées le 23/12/2026, donc elle ne dirait rien.
+
+   ⚠️ Comme la feuille, cette fiche n'avance AUCUN dossier : elle ne pointe rien,
+   n'écrit aucune tâche. C'est du papier. La seule source de l'avancement reste
+   les tâches du POS.
+   ════════════════════════════════════════════════════════════════════════════ */
+
+let _smVue        = 'feuille';  // 'feuille' | 'ouvriers'
+let _smFicheOuvre = false;      // la fiche porte-t-elle aussi les travaux déjà pointés terminés ?
+// Qui reçoit du papier. Par défaut CEUX QUI N'ONT PAS LE POS : les quatre rôles
+// d'atelier (`_ATELIER_ROLES`, les mêmes que le cloisonnement des délais) plus les
+// noms qu'aucun compte ne porte — un nom inconnu est presque toujours un ouvrier,
+// et le cacher serait exactement l'erreur que cette page corrige. Les autres
+// (admin, caissier, commerciale, livreur) ont l'écran : 8 fiches sur 27 partiraient
+// à des gens qui lisent déjà leurs tâches. La pastille les ramène, avec son compte.
+let _smOuvTous    = false;      // true = tout le monde, POS ou pas
+
+function smSetVue(v){ _smVue = (v === 'ouvriers') ? 'ouvriers' : 'feuille'; renderSuiviManuel(); }
+function smToggleFinies(){ _smFicheOuvre = !_smFicheOuvre; renderSuiviManuel(); }
+function smToggleOuvTous(){ _smOuvTous = !_smOuvTous; renderSuiviManuel(); }
+
+// Le rôle BRUT du compte (pas son libellé) : c'est lui qui dit si l'homme a le POS.
+function _smRoleCodeDe(nom){
+  const s = String(nom || '').trim().toLowerCase();
+  const u = (typeof localUsers !== 'undefined' ? localUsers : []).find(x =>
+    String(x.username || '').trim().toLowerCase() === s ||
+    String(x.label    || '').trim().toLowerCase() === s);
+  return u ? String(u.role || '') : '';
+}
+function _smSansPos(nom){
+  const code = _smRoleCodeDe(nom);
+  return !code || _ATELIER_ROLES.includes(code);
+}
+
+// Rôle déclaré de l'ouvrier, pour que la fiche dise de quel atelier elle parle.
+// Inconnu des comptes = on n'invente pas un pôle : la colonne Étape le dira.
+function _smRoleDe(nom){
+  const s = String(nom || '').trim().toLowerCase();
+  const u = (typeof localUsers !== 'undefined' ? localUsers : []).find(x =>
+    String(x.username || '').trim().toLowerCase() === s ||
+    String(x.label    || '').trim().toLowerCase() === s);
+  return u ? (ROLE_LABELS[u.role] || u.role || '') : '';
+}
+
+// ── Regroupement par personne ───────────────────────────────────────────────
+// Même source que la colonne « Responsables » (`r.travaux`, tiré de l'index
+// complet des tâches) : les deux rendus ne peuvent donc pas se contredire.
+// Les noms sont regroupés SANS tenir compte de la casse — la feuille Taches
+// porte « chris » et « Chris », « ndrasana » et « Ndrasana » : deux fiches pour
+// un seul homme, c'est une fiche fausse.
+function _smOuvriers(rows){
+  const m = new Map();
+  (Array.isArray(rows) ? rows : []).forEach(r => {
+    (Array.isArray(r.travaux) ? r.travaux : []).forEach(t => {
+      const nom = _resolveOperatorLabel(t.operateur || '') || String(t.operateur || '').trim();
+      if (!nom) return;
+      const cle = nom.trim().toLowerCase();
+      if (!m.has(cle)) m.set(cle, { cle, nom, role:_smRoleDe(nom), lignes:[],
+                                    ouvertes:0, finies:0, dos:new Set(), etapes:{} });
+      const o = m.get(cle);
+      // Une étape reprise porte deux tâches pour le même homme : une seule ligne
+      // de fiche, sinon il la remplit deux fois sans savoir laquelle est laquelle.
+      if (o.lignes.some(l => l.r.id === r.id && l.etapeCode === t.etapeCode)) return;
+      const fini = String(t.statut || '') === 'TERMINE';
+      o.lignes.push({ r, etapeCode:t.etapeCode, etapeLabel:_smEtapeLabel(t.etapeCode),
+                      statut:String(t.statut || ''), fini });
+      o.dos.add(r.id);
+      o.etapes[t.etapeCode] = (o.etapes[t.etapeCode] || 0) + 1;
+      if (fini) o.finies++; else o.ouvertes++;
+    });
+  });
+  const ordre = { P1:0, P2:1, P3:2, DORMANT:3, VERIF:4 };
+  const out = [...m.values()];
+  // Dans la fiche, l'ordre est celui du travail : P1 d'abord, urgents en tête.
+  out.forEach(o => o.lignes.sort((a, b) =>
+    ((ordre[a.r.prio] ?? 9) - (ordre[b.r.prio] ?? 9))
+    || (b.r.urgent ? 1 : 0) - (a.r.urgent ? 1 : 0)
+    || String(a.r.client).localeCompare(String(b.r.client), 'fr')));
+  out.sort((a, b) => (b.ouvertes - a.ouvertes) || a.nom.localeCompare(b.nom, 'fr'));
+  return out;
+}
+
+// La liste réellement affichée et imprimée. Séparée de `_smOuvriers` pour que la
+// pastille puisse annoncer le compte de l'autre côté sans toucher au filtre courant.
+function _smOuvriersVus(rows){
+  const tous = _smOuvriers(rows);
+  return _smOuvTous ? tous : tous.filter(o => _smSansPos(o.nom));
+}
+
+function _smLignesFiche(o){
+  return o.lignes.filter(l => _smFicheOuvre || !l.fini);
+}
+
+// ── Écran : qui a quoi, avant d'imprimer ────────────────────────────────────
+function _smOuvriersHtml(rows){
+  const ouvriers = _smOuvriersVus(rows);
+  const tous     = _smOuvriers(rows);
+  const caches   = tous.length - (_smOuvTous ? tous.length : ouvriers.length);
+  if (!ouvriers.length){
+    return `<div class="sm-empty">
+      <div class="sm-empty-ic">☐</div>
+      <p class="sm-empty-t">${_tachesIdxLoaded
+        ? 'Personne n\u2019est posé sur ces dossiers'
+        : 'Lecture des tâches en cours'}</p>
+      <p class="sm-empty-s">${_tachesIdxLoaded
+        ? 'Aucune tâche nommée sur les dossiers affichés — attribuez-les depuis la page Production.'
+        : 'Les fiches s\u2019affichent dès que l\u2019index des tâches est lu. Cliquez sur Actualiser.'}</p></div>`;
+  }
+  const total = ouvriers.reduce((s, o) => s + _smLignesFiche(o).length, 0);
+  const corps = ouvriers.map(o => {
+    const n = _smLignesFiche(o).length;
+    const etapes = Object.entries(o.etapes)
+      .sort((a, b) => b[1] - a[1])
+      .map(([c, k]) => _smEsc(_smEtapeLabel(c)) + ' <b>' + k + '</b>').join(' · ');
+    return `<tr class="${n ? '' : 'sm-tr--vide'}">
+      <td><div class="sm-ref">${_smEsc(o.nom)}</div>
+          <div class="sm-cli">${o.role ? _smEsc(o.role) : '<span class="sm-dash">compte inconnu</span>'}</div></td>
+      <td class="sm-c"><b class="sm-ouv-n">${o.ouvertes}</b></td>
+      <td class="sm-c">${o.finies ? o.finies : '<span class="sm-dash">—</span>'}</td>
+      <td class="sm-c">${o.dos.size}</td>
+      <td class="sm-resp">${etapes || '<span class="sm-dash">—</span>'}</td>
+      <td class="sm-c">${n
+        ? `<button type="button" class="sm-btn sm-btn--fill" onclick="printFicheOuvrier('${_smEsc(o.cle)}')">Fiche</button>`
+        : '<span class="sm-dash">rien à sortir</span>'}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="sm-ouv-bar">
+      <button type="button" class="sm-chip${_smOuvTous ? ' sm-chip--on' : ''}" onclick="smToggleOuvTous()"
+              title="${_smOuvTous
+                ? 'Afficher seulement ceux qui n\u2019ont pas le POS : atelier, PAO, et les noms sans compte'
+                : 'Ajouter ceux qui ont d\u00e9j\u00e0 l\u2019\u00e9cran : admin, caissier, commerciale, livreur'}">${
+        _smOuvTous ? 'Tout le monde' : 'Sans le POS (atelier &amp; PAO)'}<span class="sm-chip-n">${ouvriers.length}</span></button>
+      <span class="sm-count" style="margin:0">${total} ${total>1?'travaux':'travail'} à sortir sur ${ouvriers.length} fiche${ouvriers.length>1?'s':''}${
+        _smFicheOuvre ? ', travaux déjà pointés compris' : ''}${
+        caches ? ' &middot; ' + caches + ' personne' + (caches>1?'s':'') + ' qui ' + (caches>1?'ont':'a') + ' le POS, hors de cette liste' : ''}</span>
+    </div>
+    <div class="sm-tablewrap"><table class="sm-table sm-table--ouv">
+      <thead>
+        <tr class="sm-head-grp"><th colspan="5" class="sm-g-auto">Ce que le POS sait</th>
+          <th class="sm-g-main">Papier</th></tr>
+        <tr>
+          <th style="width:190px">Ouvrier</th>
+          <th style="width:90px">À faire<span class="sm-th-s">non pointés</span></th>
+          <th style="width:90px">Pointés<span class="sm-th-s">terminés</span></th>
+          <th style="width:80px">Dossiers</th>
+          <th>Étapes qui lui sont attribuées</th>
+          <th style="width:92px"></th>
+        </tr>
+      </thead>
+      <tbody>${corps}</tbody>
+    </table></div>`;
+}
+
+// ── Impression ─────────────────────────────────────────────────────────────
+// Une page A4 paysage par ouvrier. Onze colonnes : quatre sorties du POS, sept
+// à remplir au stylo. Quatre lignes vierges à la fin — un ouvrier fait toujours
+// un travail que personne ne lui avait attribué, et s'il n'a pas où l'écrire,
+// il ne l'écrit pas.
+const _SM_FICHE_VIDES = 4;
+
+// Sur l'écran, la pastille montre le CODE pour P1/P2/P3 et le MOT pour les deux
+// autres : « DORMANT » et « VERIF » sont du jargon de classeur, illisible pour
+// celui qui reçoit la feuille. La fiche suit la même règle, mot pour mot.
+function _smPrioPrint(code){
+  const p = _smPrioConf(code);
+  return (p.code === 'P1' || p.code === 'P2' || p.code === 'P3') ? p.code : p.label;
+}
+
+function _smFicheOuvrierHtml(o){
+  const lignes = _smLignesFiche(o);
+  const bl = '<span class="pointille"></span>';
+  const corps = lignes.map(l => `<tr class="${l.r.urgent ? 'p-urg' : ''}">
+      <td class="p-c"><b>${_smEsc(_smPrioPrint(l.r.prio))}</b>${l.r.urgent ? '<div class="p-urgtag">URGENT</div>' : ''}</td>
+      <td><b>${_smEsc(l.r.client)}</b><div class="p-ref">${_smEsc(l.r.numero)}</div></td>
+      <td>${l.r.articles.map(a => _smEsc(a.nom) + ' ×' + a.qty).join('<br>') || '—'}</td>
+      <td class="p-c">${_smEsc(l.etapeLabel)}
+        ${l.statut === 'EN_COURS' ? '<div class="p-st">commencé</div>' : ''}
+        ${l.fini ? '<div class="p-st p-st--ok">déjà pointé</div>' : ''}</td>
+      <td>${bl}</td><td>${bl}</td><td>${bl}</td><td>${bl}</td>
+      <td>${bl}</td><td>${bl}</td><td>${bl}</td>
+    </tr>`).join('')
+    + Array.from({ length:_SM_FICHE_VIDES }, () => `<tr class="p-libre">
+      <td class="p-c">${bl}</td><td>${bl}</td><td>${bl}</td><td>${bl}</td>
+      <td>${bl}</td><td>${bl}</td><td>${bl}</td><td>${bl}</td>
+      <td>${bl}</td><td>${bl}</td><td>${bl}</td></tr>`).join('');
+
+  const caches = o.lignes.length - lignes.length;
+  const filtre = _smDateLabel();
+  return `<section class="fiche">
+    <div class="fh">
+      <div>
+        <h1>Fiche de travaux — ${_smEsc(o.nom)}</h1>
+        <p class="sub">${o.role ? _smEsc(o.role) + ' · ' : ''}FOREVER MG · éditée le
+          ${new Date().toLocaleDateString('fr-FR')} à ${new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}
+          ${filtre ? ' · ' + _smEsc(filtre) : ''}</p>
+      </div>
+      <div class="fh-n"><b>${lignes.length}</b><span>travaux</span></div>
+    </div>
+    <table>
+      <colgroup>
+        <col style="width:16mm"><col style="width:34mm"><col style="width:45mm"><col style="width:23mm">
+        <col style="width:19mm"><col style="width:14mm"><col style="width:14mm"><col style="width:14mm">
+        <col style="width:37mm"><col style="width:18mm"><col style="width:35mm">
+      </colgroup>
+      <thead>
+        <tr><th colspan="4" class="grp-auto">Travail attribué (sorti du POS)</th>
+            <th colspan="7" class="grp">À remplir à la main, chaque jour</th></tr>
+        <tr>
+          <th>Prio.</th><th>Client / N°</th><th>Article</th><th>Étape</th>
+          <th>Date</th><th>Début</th><th>Fin</th><th>Qté faite</th>
+          <th>Avec moi<span class="th-s">qui a travaillé avec lui</span></th>
+          <th>Visa</th><th>Observations</th>
+        </tr>
+      </thead>
+      <tbody>${corps}</tbody>
+    </table>
+    <div class="fv">
+      <div class="fv-b"><span>Visa de l'ouvrier</span></div>
+      <div class="fv-b"><span>Visa du responsable</span></div>
+      <div class="fv-t">
+        Les quatre dernières lignes sont libres : y écrire un travail qui n'était pas sur la fiche.
+        ${caches ? '<br><b>' + caches + (caches > 1
+            ? ' travaux déjà pointés terminés dans le POS ne figurent pas ici.'
+            : ' travail déjà pointé terminé dans le POS ne figure pas ici.') + '</b>' : ''}
+        <br>Fiche remplie au stylo, puis rendue au responsable — c'est la seule trace du travail de celui qui n'a pas le POS.
+      </div>
+    </div>
+  </section>`;
+}
+
+function _smFicheStyle(){
+  return `<style>
+    @page{size:A4 landscape;margin:7mm}
+    body{font-family:'DM Sans',Arial,sans-serif;color:#1c1917;margin:0;padding:0}
+    .fiche{page-break-after:always}
+    .fiche:last-child{page-break-after:auto}
+    .fh{display:flex;align-items:flex-start;justify-content:space-between;gap:10mm;
+        border-bottom:1.5px solid #1a4a3a;padding-bottom:4px;margin-bottom:7px}
+    h1{font-size:15pt;margin:0 0 2px;color:#1a4a3a}
+    .sub{font-size:8.5pt;color:#78716c;margin:0}
+    .fh-n{text-align:center;border:1.5px solid #1a4a3a;border-radius:5px;padding:3px 10px;flex:none}
+    .fh-n b{display:block;font-size:17pt;line-height:1;color:#1a4a3a}
+    .fh-n span{font-size:6.5pt;text-transform:uppercase;letter-spacing:.08em;color:#78716c}
+    table{width:100%;border-collapse:collapse;font-size:7.5pt;table-layout:fixed}
+    thead{display:table-header-group}
+    th{background:#1a4a3a;color:#fff;text-align:left;padding:4px 5px;font-size:7pt;
+       text-transform:uppercase;letter-spacing:.04em;border:1px solid #1a4a3a}
+    th.grp{background:#e8834a;border-color:#e8834a;text-align:center;font-size:7.5pt}
+    th.grp-auto{background:#153d30;border-color:#153d30;text-align:center;font-size:7.5pt}
+    .th-s{display:block;font-weight:400;text-transform:none;letter-spacing:0;font-size:6pt;opacity:.85;margin-top:1px}
+    td{border:1px solid #b8b4ae;padding:4px 5px;vertical-align:top;word-wrap:break-word;height:7mm}
+    tr{page-break-inside:avoid}
+    .p-c{text-align:center}
+    .p-ref{font-size:6.5pt;color:#78716c}
+    .p-st{font-size:6pt;font-weight:700;color:#c2410c;margin-top:2px}
+    .p-st--ok{color:#16a34a}
+    .p-urg td{border-color:#dc2626}
+    .p-urgtag{display:inline-block;white-space:nowrap;font-size:5.5pt;font-weight:800;color:#dc2626;
+      border:1px solid #dc2626;border-radius:3px;padding:0 2px;margin-top:2px;letter-spacing:-.01em}
+    .p-libre td{background:#fafaf9}
+    .pointille{display:block;border-bottom:1px dotted #a8a29e;height:9px}
+    .fv{display:flex;align-items:flex-end;gap:8mm;margin-top:7px}
+    .fv-b{width:52mm;flex:none;border:1px solid #b8b4ae;border-radius:4px;height:17mm;position:relative}
+    .fv-b span{position:absolute;bottom:1.5mm;left:0;right:0;text-align:center;font-size:6.5pt;color:#78716c}
+    .fv-t{font-size:6.5pt;color:#78716c;line-height:1.5}
+  </style>`;
+}
+
+function _smOuvrirImpression(titre, html, largeur){
+  const w = window.open('', '_blank', 'width=' + (largeur || 1100) + ',height=760');
+  if (!w){ showToast('Autorisez les popups pour imprimer', 'error'); return false; }
+  w.document.write(`<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8">
+    <title>${titre}</title>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    </head><body>${html}<script>window.onload=()=>window.print();<\/script></body></html>`);
+  w.document.close();
+  return true;
+}
+
+function printFicheOuvrier(cle){
+  // Par CLE et non par rang : la pastille de rôle ou un filtre peut avoir bougé
+  // entre l'affichage et le clic, et on n'imprime jamais la fiche du voisin.
+  const o = _smOuvriers(_smFiltrer(_smRows())).find(x => x.cle === cle);
+  if (!o){ showToast('Ouvrier introuvable', 'error'); return; }
+  if (!_smLignesFiche(o).length){ showToast('Aucun travail à sortir pour ' + o.nom, 'error'); return; }
+  _smOuvrirImpression('Fiche de travaux — ' + _smEsc(o.nom),
+    _smFicheStyle() + _smFicheOuvrierHtml(o));
+}
+
+// Toutes les fiches en une fois : une page par ouvrier, dans l'ordre de la
+// charge. Un ouvrier sans rien à sortir N'A PAS de page — une fiche vide part
+// à l'atelier et revient vide, et elle aura coûté une feuille.
+function printFichesOuvriers(){
+  const ouvriers = _smOuvriersVus(_smFiltrer(_smRows())).filter(o => _smLignesFiche(o).length);
+  if (!ouvriers.length){ showToast('Aucun travail à sortir avec ce filtre', 'error'); return; }
+  _smOuvrirImpression('Fiches de travaux par ouvrier — FOREVER MG',
+    _smFicheStyle() + ouvriers.map(_smFicheOuvrierHtml).join(''));
+  showToast(ouvriers.length + ' fiche' + (ouvriers.length > 1 ? 's' : '') + ' envoyée'
+    + (ouvriers.length > 1 ? 's' : '') + ' à l\u2019impression');
+}
+
 // ── Style ──────────────────────────────────────────────────────────────────
 function _smInjectStyle(){
   if (document.getElementById('sm-style')) return;
@@ -36444,6 +36791,17 @@ function _smInjectStyle(){
   .sm-chip:hover{background:#f5f4f2}
   .sm-chip--on{background:#1a4a3a;border-color:#1a4a3a;color:#fff}
   .sm-chip-n{font-size:11px;font-weight:700;opacity:.75}
+  .sm-vues{display:inline-flex;padding:3px;border-radius:99px;background:#f0efec;border:1px solid var(--color-border,#e5e3df)}
+  .sm-vue{padding:6px 14px;border:none;border-radius:99px;background:transparent;font-family:inherit;
+    font-size:12.5px;font-weight:600;color:var(--color-text-secondary,#78716c);cursor:pointer;transition:.15s}
+  .sm-vue:hover{color:#1a4a3a}
+  .sm-vue--on{background:#1a4a3a;color:#fff}
+  .sm-vue--on:hover{color:#fff}
+  .sm-btn--on{background:#e8f4f0;border-color:#1a4a3a;color:#1a4a3a}
+  .sm-ouv-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 8px 2px}
+  table.sm-table--ouv{min-width:860px}
+  .sm-ouv-n{font-size:16px;color:#1a4a3a}
+  .sm-table--ouv tr.sm-tr--vide td{background:#fafaf9;color:#a8a29e}
   .sm-tools{display:flex;gap:8px;margin-left:auto}
   .sm-search,.sm-select{padding:7px 11px;border:1px solid var(--color-border,#e5e3df);border-radius:9px;
     font-size:13px;font-family:inherit;background:#fff;color:var(--color-text-primary,#1c1917)}
