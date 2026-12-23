@@ -19,7 +19,7 @@ const SHEET_ID = '1Lsf_OhhuKYlSE3S_OpJwzUEy78LBdFDj_1dmYuT70eo'; // ← votre ID
 //
 // La partie après le point médian décrit le dernier changement : elle sert à
 // l'humain qui lit la réponse, le numéro seul sert à la comparaison.
-const SERVER_VERSION = "16 · 2026-12-22 · suivi manuel : la fiche remplie à la main vit dans le POS (dates en texte)";
+const SERVER_VERSION = "17 · 2026-12-23 · index maigre des tâches : qui travaille sur un dossier, sans le plafond de 500";
 
 // Feuilles existantes POS
 const SHEET_PRODUCTS     = 'Produits';
@@ -550,6 +550,7 @@ function doPost(e) {
     else if (action === 'changerOperateurTache') result = handleChangerOperateurTache(data);
     else if (action === 'setTacheEcheance')  result = handleSetTacheEcheance(data);
     else if (action === 'getTaches')         result = handleGetTaches(data);
+    else if (action === 'getTachesIndex')    result = handleGetTachesIndex();
     else if (action === 'deleteTache')       result = handleDeleteTache(data);
     else if (action === 'deleteTachesDossier') result = handleDeleteTachesDossier(data);
     else if (action === 'saveTacheSubtasks') result = handleSaveTacheSubtasks(data);
@@ -708,6 +709,7 @@ function doGet(e) {
     if (action === 'getDossiers')     return jsonResp(handleGetDossiers(e.parameter));
     if (action === 'getDossiersIndex') return jsonResp(handleGetDossiersIndex());
     if (action === 'getTaches')       return jsonResp(handleGetTaches(e.parameter));
+    if (action === 'getTachesIndex')  return jsonResp(handleGetTachesIndex());
     if (action === 'getDashboard')    return jsonResp(handleGetDashboard());
     if (action === 'getSuivi')        return jsonResp(handleGetSuivi(e.parameter));
     if (action === 'getControlPatron') return jsonResp(handleGetControlPatron(e.parameter));
@@ -4017,6 +4019,45 @@ function handleGetDossiersIndex() {
     else out[pos[id]] = e;
   }
   return { ok:true, index: out, total: out.length };
+}
+
+// INDEX MAIGRE DES TÂCHES — TOUTES, sans plafond.
+//
+// handleGetTaches ne renvoie que les 500 DERNIÈRES lignes. Sur 4 050 tâches, un
+// dossier attribué il y a plus de trois semaines n'a donc AUCUNE tâche en
+// mémoire, et tout écran qui NOMME qui travaille affiche une case vide — qui se
+// lit exactement comme « personne n'est attribué ». Mesuré le 23/12/2026 sur la
+// feuille réelle : 122 des 246 lignes du Suivi manuel étaient dans ce cas.
+//
+// Le payload complet des 4 050 tâches pèse 1 347 Ko : c'est le mal qu'on vient
+// de soigner sur les commandes et les dossiers. Or pour dire QUI est sur un
+// dossier, trois champs suffisent — l'étape, l'opérateur, le statut — et le
+// dossier les regroupe. 211 Ko au lieu de 1 347, soit 16 %.
+//
+// ⚠️ Groupé PAR DOSSIER, pas une entrée par tâche : l'id de dossier fait 20
+// caractères et se répète 4 fois en moyenne. Sans le regroupement, l'index
+// pèserait 55 Ko de plus pour la même information.
+function handleGetTachesIndex() {
+  const sh = getSS().getSheetByName(SHEET_TACHES);
+  if (!sh) return { ok:true, index:[], total:0 };
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return { ok:true, index:[], total:0 };
+  // Colonnes A..G : Id, DossierId, NumeroDossier, EtapeCode, EtapeLabel, Operateur, Statut.
+  // On ne garde que DossierId (B), EtapeCode (D), Operateur (F) et Statut (G).
+  const rows = sh.getRange(2, 1, lastRow - 1, 7).getValues();
+  const out = [], pos = {};
+  let total = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r[0]) continue;                 // ligne vide
+    const dos = String(r[1] || '');
+    if (!dos) continue;                  // tâche libre, sans dossier : rien à dire ici
+    const t = [ String(r[3] || ''), String(r[5] || ''), String(r[6] || '') ];
+    if (pos[dos] === undefined) { pos[dos] = out.length; out.push([dos, [t]]); }
+    else out[pos[dos]][1].push(t);
+    total++;
+  }
+  return { ok:true, index: out, total: total, dossiers: out.length };
 }
 
 // ── Persistance dossier RES/CMD depuis le frontend ─────────

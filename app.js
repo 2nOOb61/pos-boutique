@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '273 · 2026-12-22';
+const APP_VERSION = '274 · 2026-12-23';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -884,8 +884,14 @@ function showPage(id, btn, bnavBtn) {
   // Suivi manuel : les fiches remplies à la main vivent dans leur propre feuille,
   // et les courses disent « en livraison » (règle de priorité P1) — sans ces deux
   // lectures la feuille sortirait vierge et mal classée.
-  if (id==='suivi-manuel'){ _ensureDossierLinks(); renderSuiviManuel();
+  if (id==='suivi-manuel'){ if (!_tachesIdxLoaded) _tachesIndexFromCache();
+    _ensureDossierLinks(); renderSuiviManuel();
+    // L'index maigre des tâches EN PLUS de `_loadTachesQuietly` : celui-ci est
+    // plafonné à 500 tâches sur 4 050, donc il ne peut pas dire qui travaille sur
+    // un dossier attribué il y a trois semaines — ni, par conséquent, lequel
+    // n'est attribué à personne.
     if (APPS_SCRIPT_URL) Promise.all([loadDossiers(), _loadTachesQuietly(), _smLoadFromScript(),
+        loadTachesIndexFromScript().catch(()=>{}),
         loadCommandesFromScript(), loadReservationsFromScript(), loadLivEtatsFromScript()])
       .then(() => { _ensureDossierLinks(); renderSuiviManuel(); }).catch(()=>{}); }
   if (id==='messagerie')   { loadMessagerie(); _autoRefreshMessagerie(); }
@@ -5461,7 +5467,7 @@ async function apiCall(payload) {
   if (!APPS_SCRIPT_URL) return null;
 
   // ── LECTURES & LOGIN : requête GET avec params individuels ─
-  const getActions = ['getProducts', 'getSales', 'ping', 'initSheets', 'login', 'getUsers', 'getReservations', 'getCommandes', 'getCommandesIndex', 'getEncaissements', 'getDepenses', 'getCoursesLibres', 'getLivraisonsEtats', 'getLivraisonsJournal', 'getBats', 'getFinition', 'getArretsCaisse', 'getJournal', 'getDossiers', 'getDossiersIndex', 'getTaches', 'getDashboard', 'getControlPatron', 'getComments', 'getNotifs', 'getModifs', 'getShopConfig', 'getRythme', 'getDriveFolderUrl', 'getSharedFiles', 'getMachineSessions', 'getMatieres', 'getMouvementsMatieres', 'getSuiviManuel'];
+  const getActions = ['getProducts', 'getSales', 'ping', 'initSheets', 'login', 'getUsers', 'getReservations', 'getCommandes', 'getCommandesIndex', 'getEncaissements', 'getDepenses', 'getCoursesLibres', 'getLivraisonsEtats', 'getLivraisonsJournal', 'getBats', 'getFinition', 'getArretsCaisse', 'getJournal', 'getDossiers', 'getDossiersIndex', 'getTaches', 'getDashboard', 'getControlPatron', 'getComments', 'getNotifs', 'getModifs', 'getShopConfig', 'getRythme', 'getDriveFolderUrl', 'getSharedFiles', 'getMachineSessions', 'getMatieres', 'getMouvementsMatieres', 'getSuiviManuel', 'getTachesIndex'];
   if (getActions.includes(payload.action)) {
     const buildUrl = () => {
       let url = APPS_SCRIPT_URL + '?action=' + payload.action;
@@ -11477,6 +11483,53 @@ async function loadDossiersIndexFromScript(opts) {
   dossiersIndex   = idx;
   _dosIdxLoadedAt = Date.now();
   safeLocalSet('pos-dossiers-index', JSON.stringify(idx));
+}
+
+// ── INDEX MAIGRE DES TÂCHES : qui travaille sur un dossier ──────────────────
+//
+// `getTaches` ne rend que les 500 DERNIÈRES tâches (plafond serveur). Sur 4 050,
+// un dossier attribué il y a plus de trois semaines n'a donc aucune tâche en
+// mémoire : tout écran qui NOMME qui travaille affiche une case vide, et une case
+// vide se lit « personne n'est attribué ». Mesuré le 23/12/2026 : 122 des 246
+// lignes du Suivi manuel étaient dans ce cas, alors que nao, aro, ndrasana ou
+// chris y étaient bel et bien posés.
+//
+// L'index dit, pour les 4 050 tâches et en 211 Ko (16 % du payload complet),
+// l'étape, l'opérateur et le statut de chacune, regroupés par dossier. Il ne
+// REMPLACE pas `taches` : les pointages, les minuteurs et les photos continuent
+// de passer par la lecture complète. Il ne sert qu'à nommer les mains.
+let tachesIndex     = {};     // dossierId -> [{ etapeCode, operateur, statut }]
+let _tachesIdxAt    = 0;      // dernière lecture réussie (ms)
+let _tachesIdxLoaded = false; // ⚠️ une lecture ratée ne doit pas passer pour « aucune tâche »
+
+function _tachesIndexFromCache() {
+  try {
+    const b = JSON.parse(localStorage.getItem('pos-taches-index') || 'null');
+    if (b && typeof b === 'object' && !Array.isArray(b)) { tachesIndex = b; _tachesIdxLoaded = true; }
+  } catch(e) { console.warn('[Taches] index local illisible', e); }
+}
+
+async function loadTachesIndexFromScript(opts) {
+  if (!APPS_SCRIPT_URL) return;
+  const force = !!(opts && opts.force);
+  if (!force && _tachesIdxAt && Date.now() - _tachesIdxAt < 120000) return;
+  const r = await apiCall({ action:'getTachesIndex' });
+  // ⚠️ Un index vide ne prouve rien : s'il n'y a pas de tableau, on garde ce
+  // qu'on avait et on NE déclare PAS la lecture aboutie.
+  if (!r || !r.ok || !Array.isArray(r.index)) return;
+  const idx = {};
+  r.index.forEach(e => {
+    if (!e || !e[0] || !Array.isArray(e[1])) return;
+    idx[String(e[0])] = e[1].map(t => ({
+      etapeCode: String((t && t[0]) || ''),
+      operateur: String((t && t[1]) || ''),
+      statut:    String((t && t[2]) || ''),
+    }));
+  });
+  tachesIndex      = idx;
+  _tachesIdxAt     = Date.now();
+  _tachesIdxLoaded = true;
+  safeLocalSet('pos-taches-index', JSON.stringify(idx));
 }
 
 function _ensureDossierLinks() {
@@ -35400,6 +35453,10 @@ let _smPrio         = '';      // '' = toutes | P1 | P2 | P3 | DORMANT | VERIF
 let _smEtat         = 'tous';  // tous | arempl | encours | bloques | complets
 let _smSearch       = '';
 let _smCommercial    = '';
+// Pastille indépendante des cinq états de fiche : « Non attribué » parle du
+// DOSSIER (personne n'est posé dessus), pas de la fiche. La mêler à « Bloquées »
+// ou « Fiche vierge » obligerait à choisir entre deux questions sans rapport.
+let _smNonAttr      = false;
 // Filtre par date. Il porte sur l'ÉCHÉANCE : c'est la seule date que la page
 // affiche, et celle dont toute la priorité est tirée. Un dossier SANS échéance ne
 // peut pas être rangé dans une plage — il sort du filtre, et la ligne de compte le
@@ -35595,6 +35652,30 @@ function _smArticles(d, src){
   return [];
 }
 
+// ── Qui travaille sur le dossier : la liste COMPLÈTE, pas les 500 dernières ──
+// `taches` est plafonné à 500 par le serveur ; `tachesIndex` porte les 4 050.
+// L'index est donc la base, et les tâches chargées l'écrasent étape par étape :
+// un pointage de la minute n'est pas encore dans l'index, et c'est lui qui dit
+// « en cours ».
+function _smBrutTaches(dossierId, reelles){
+  if (!_tachesIdxLoaded) return reelles;   // index jamais lu : ne rien deviner
+  const lean = tachesIndex[String(dossierId)] || [];
+  const m = new Map();
+  const cle = t => String((t && t.etapeCode) || '') + '|' + String((t && t.operateur) || '');
+  lean.forEach(t => m.set(cle(t), t));
+  (Array.isArray(reelles) ? reelles : []).forEach(t => m.set(cle(t), t));
+  return [...m.values()];
+}
+
+// ⚠️ « Non attribué » ne se déduit JAMAIS d'une case vide : tant que l'index n'a
+// pas été lu, une case vide est une lecture manquante, pas une absence
+// d'attribution — c'est exactement la confusion que cet écran corrige. On ne
+// l'annonce donc que sur l'index, et seulement si PERSONNE n'est nommé.
+function _smNonAttribue(brut){
+  if (!_tachesIdxLoaded) return false;
+  return !(Array.isArray(brut) ? brut : []).some(t => String((t && t.operateur) || '').trim());
+}
+
 // ── Périmètre : les dossiers qui attendent encore quelque chose ─────────────
 // Le classeur part des commandes « En attente ». Ici : tout dossier non abandonné
 // dont la vente d'origine n'est ni annulée ni finalisée — plus les dossiers créés
@@ -35625,11 +35706,13 @@ function _smRows(){
       ? 'CREE'
       : (r0.done ? 'LIVRE' : (r0.cur || (ETAPES_CONFIG.some(e => e.code === d.statut) ? d.statut : 'CREE')));
     const f = fiches.get(String(d.id)) || _smVierge(d);
+    const brut = _smBrutTaches(d.id, idx.get(d.id) || []);
     out.push({
       id:d.id, numero:d.numeroDossier || d.id, client:d.client || '—',
       articles:_smArticles(d, src),
       etapeCode:etape, etapeLabel:_smEtapeLabel(etape),
-      responsables:_smResponsables(r0.dt, idx.get(d.id) || [], comm(d)),
+      responsables:_smResponsables(r0.dt, brut, comm(d)),
+      nonAttribue:_smNonAttribue(brut),
       prio:prio.code, ech:prio.ech, jours:prio.jours, enLiv,
       urgent:r0.urgent, done:r0.done,
       srcKey:_dossierSourceKey(d) || ('dossier:' + d.id),
@@ -35724,6 +35807,7 @@ function _smFiltrer(rows){
   return rows.filter(r =>
     (!_smPrio || r.prio === _smPrio) &&
     (!_smCommercial || r.commercial === _smCommercial) &&
+    (!_smNonAttr || r.nonAttribue) &&
     _smMatchDate(r) && _smMatchEtat(r) && _smMatchRecherche(r));
 }
 
@@ -35753,9 +35837,13 @@ function _smAchatsHtml(achats){
   ).join('') + '</ul>';
 }
 
-function _smRespHtml(lignes){
-  if (!lignes.length) return '<span class="sm-dash">—</span>';
-  return lignes.map(l =>
+// Le badge « Non attribué » passe AVANT les noms : c'est l'information qui
+// décide d'une action. Sans lui, un dossier que personne ne tient se lit comme
+// un dossier attribué il y a longtemps — les deux montraient la même case.
+function _smRespHtml(lignes, nonAttribue){
+  const na = nonAttribue ? '<div class="sm-na">Non attribué</div>' : '';
+  if (!lignes.length) return na || '<span class="sm-dash">—</span>';
+  return na + lignes.map(l =>
     `<div class="sm-resp-l"><span class="sm-resp-p">${_smEsc(l.pole)}</span> ${_smEsc(l.gens.join(', '))}</div>`
   ).join('');
 }
@@ -35768,13 +35856,13 @@ function _smArticlesHtml(articles){
 
 function _smLigneHtml(r){
   const f = r.fiche;
-  return `<tr class="${r.vide ? 'sm-tr--vide' : ''}${r.blocage ? ' sm-tr--bloc' : ''}">
+  return `<tr class="${r.vide ? 'sm-tr--vide' : ''}${r.blocage ? ' sm-tr--bloc' : ''}${r.nonAttribue ? ' sm-tr--na' : ''}">
     <td class="sm-c">${_smBadgePrio(r.prio)}${r.urgent ? '<div class="sm-urg">URGENT</div>' : ''}</td>
     <td><div class="sm-ref">${_smEsc(r.numero)}</div><div class="sm-cli">${_smEsc(r.client)}</div>
         ${r.ech ? `<div class="sm-ech">${_smEsc(_dispDate(r.ech) || r.ech)}${r.jours != null && r.jours < 0 ? ' · retard ' + (-r.jours) + ' j' : ''}</div>` : '<div class="sm-ech sm-ech--no">sans échéance</div>'}</td>
     <td>${_smArticlesHtml(r.articles)}</td>
     <td class="sm-c"><span class="sm-etape">${_smEsc(r.etapeLabel)}</span>${r.enLiv ? '<div class="sm-enliv">en livraison</div>' : ''}</td>
-    <td class="sm-resp">${_smRespHtml(r.responsables)}</td>
+    <td class="sm-resp">${_smRespHtml(r.responsables, r.nonAttribue)}</td>
     <td>${_smRecuHtml(f.paoRecuLe, f.paoHeure, f.paoPar, f.paoVisa)}</td>
     <td class="sm-c">
       <button type="button" class="sm-check${f.suiviCoche ? ' sm-check--on' : ''}"
@@ -35835,6 +35923,12 @@ function _smFiltresHtml(rows){
     <div class="sm-chips">
       ${etat('tous', 'Tout')}${etat('arempl', 'Fiche vierge')}${etat('encours', 'Commencée')}
       ${etat('bloques', 'Bloquées')}${etat('complets', 'Complètes')}
+      <button type="button" class="sm-chip sm-chip--na${_smNonAttr ? ' sm-chip--on' : ''}"
+              onclick="smToggleNonAttr()"
+              title="${_tachesIdxLoaded
+                ? 'Dossiers sur lesquels personne n\u2019est posé — aucune tâche n\u2019est attribuée à quelqu\u2019un'
+                : 'Lecture des tâches en cours — le compte n\u2019est pas encore sûr'}">Non attribué<span class="sm-chip-n">${
+        _tachesIdxLoaded ? rows.filter(r => r.nonAttribue).length : '…'}</span></button>
     </div>
     <div class="sm-tools">
       <input type="search" id="smSearch" class="sm-search" placeholder="Client, article, achat, blocage…"
@@ -35933,6 +36027,7 @@ async function smActualiser(){
   if (!APPS_SCRIPT_URL){ renderSuiviManuel(); return; }
   try {
     await Promise.all([loadDossiers(), _loadTachesQuietly(), _smLoadFromScript(),
+      loadTachesIndexFromScript({ force:true }).catch(()=>{}),
       loadCommandesFromScript(), loadLivEtatsFromScript()]);
     _ensureDossierLinks();
   } catch(e){}
@@ -35943,6 +36038,7 @@ async function smActualiser(){
 function smSetPrio(c){ _smPrio = c; renderSuiviManuel(); }
 function smSetEtat(c){ _smEtat = c; renderSuiviManuel(); }
 function smSetCommercial(c){ _smCommercial = c; renderSuiviManuel(); }
+function smToggleNonAttr(){ _smNonAttr = !_smNonAttr; renderSuiviManuel(); }
 // Recliquer la pastille active la retire : pas de filtre sans issue.
 function smSetDate(mode){
   _smDate = { mode:(_smDate.mode === mode ? '' : mode), du:'', au:'' };
@@ -36174,7 +36270,7 @@ function _smPrintHtml(rows, vierge){
       <td><b>${_smEsc(r.client)}</b><div class="p-ref">${_smEsc(r.numero)}</div></td>
       <td>${r.articles.map(a => _smEsc(a.nom) + ' ×' + a.qty).join('<br>') || '—'}</td>
       <td class="p-c">${_smEsc(r.etapeLabel)}</td>
-      <td class="p-resp">${r.responsables.map(l => '<div><b>' + _smEsc(l.pole) + '</b> : ' + _smEsc(l.gens.join(', ')) + '</div>').join('') || '—'}</td>
+      <td class="p-resp">${r.nonAttribue ? '<div class="p-na">NON ATTRIBUÉ</div>' : ''}${r.responsables.map(l => '<div><b>' + _smEsc(l.pole) + '</b> : ' + _smEsc(l.gens.join(', ')) + '</div>').join('') || (r.nonAttribue ? '' : '—')}</td>
       <td>${_smRecuPrint(f.paoRecuLe, f.paoHeure, f.paoPar, f.paoVisa, vierge)}</td>
       <td class="p-c p-box">${(!vierge && f.suiviCoche) ? '☒' : '☐'}</td>
       <td>${ach}</td>
@@ -36208,6 +36304,8 @@ function _smPrintHtml(rows, vierge){
     .p-box{font-size:14pt;line-height:1}
     .p-urg td{border-color:#dc2626}
     .p-urgtag{font-size:6pt;font-weight:800;color:#dc2626;border:1px solid #dc2626;border-radius:3px;padding:0 2px;margin-top:2px}
+    .p-na{font-size:6.5pt;font-weight:800;color:#b45309;background:#fef3c7;border:1px solid #d97706;
+      border-radius:3px;padding:0 3px;margin-bottom:2px;display:inline-block}
     .foot{margin-top:8px;font-size:7pt;color:#78716c}
   </style>
   <h1>Suivi manuel des dossiers — FOREVER MG</h1>
@@ -36282,6 +36380,8 @@ function printSuiviManuelFiche(dossierId){
     .fb-g{display:grid;grid-template-columns:1fr 1fr;gap:7px 18px;font-size:9.5pt;line-height:1.7}
     .ach{font-size:9.5pt;line-height:1.9}
     .lignevide{border-bottom:1px dotted #78716c;display:inline-block;min-width:60%}
+    .na{font-size:8.5pt;font-weight:800;color:#b45309;background:#fef3c7;border:1px solid #d97706;
+      border-radius:4px;padding:1px 5px}
     .foot{margin-top:16px;font-size:8pt;color:#78716c;border-top:1px solid #e5e3df;padding-top:8px}
   </style>
   <h1>Fiche de suivi manuel</h1>
@@ -36292,7 +36392,7 @@ function printSuiviManuelFiche(dossierId){
     <div class="ref">${_smEsc(r.numero)} · priorité ${_smEsc(r.prio)}${r.ech ? ' · échéance ' + _smEsc(_dispDate(r.ech) || r.ech) : ' · sans échéance'}</div>
     <div class="ligne"><b>Articles :</b> ${_smEsc(r.articles.map(a => a.nom + ' ×' + a.qty).join(' · ')) || '—'}</div>
     <div class="ligne"><b>Étape actuelle :</b> ${_smEsc(r.etapeLabel)}</div>
-    <div class="ligne"><b>Responsables :</b> ${r.responsables.map(l => _smEsc(l.pole) + ' : ' + _smEsc(l.gens.join(', '))).join(' — ') || '—'}</div>
+    <div class="ligne"><b>Responsables :</b> ${r.nonAttribue ? '<span class="na">NON ATTRIBUÉ</span> ' : ''}${r.responsables.map(l => _smEsc(l.pole) + ' : ' + _smEsc(l.gens.join(', '))).join(' — ') || (r.nonAttribue ? '' : '—')}</div>
   </div>
   ${bloc('Fichier PAO reçu', f.paoRecuLe, f.paoHeure, f.paoPar, f.paoVisa)}
   <div class="fb"><div class="fb-t">Suivi</div>
@@ -36378,6 +36478,10 @@ function _smInjectStyle(){
   .sm-table tr.sm-tr--vide td{background:#fffdf7}
   .sm-table tr.sm-tr--vide:hover td{background:#fdf8ec}
   .sm-table tr.sm-tr--bloc td{box-shadow:inset 3px 0 0 #7c3aed}
+  /* Même spécificité que .sm-tr--vide, et posée après : une fiche vierge l'est
+     presque toujours, donc c'est le défaut d'attribution qui doit se voir. */
+  .sm-table tr.sm-tr--na td{background:#fffbeb}
+  .sm-table tr.sm-tr--na:hover td{background:#fef6dd}
   .sm-c{text-align:center}
   .sm-prio{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:800}
   .sm-urg{font-size:9px;font-weight:800;color:#dc2626;margin-top:3px;letter-spacing:.08em}
@@ -36394,6 +36498,9 @@ function _smInjectStyle(){
   .sm-recu{font-size:11.5px;line-height:1.5;color:#1c1917}
   .sm-todo{font-size:11px;color:#b45309;background:#fef3c7;padding:1px 7px;border-radius:99px;font-weight:600}
   .sm-dash{color:#d6d3d1}
+  .sm-na{display:inline-block;font-size:10.5px;font-weight:700;color:#b45309;background:#fef3c7;
+    border-radius:99px;padding:1px 8px;margin-bottom:3px;letter-spacing:.01em}
+  .sm-chip--na.sm-chip--on{background:#b45309;border-color:#b45309}
   .sm-ach{margin:0;padding:0;list-style:none;font-size:11.5px;line-height:1.55}
   .sm-ach li{white-space:normal}
   .sm-ach--ok{color:#16a34a;text-decoration:line-through}
