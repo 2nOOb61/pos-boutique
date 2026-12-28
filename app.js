@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '281 · 2026-12-28';
+const APP_VERSION = '282 · 2026-12-28';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -890,7 +890,8 @@ function showPage(id, btn, bnavBtn) {
   // sans elles, le point d'attention « fiche non remplie » se déclencherait à tort.
   if (id==='suivi')        { _ensureDossierLinks(); renderSuiviPage(); _sviStartAuto();
     if (APPS_SCRIPT_URL) Promise.all([loadDossiers(), _loadTachesQuietly(), _loadFinitionsFromScript(),
-        loadCommandesFromScript(), loadReservationsFromScript(), loadBatsFromScript()])
+        loadCommandesFromScript(), loadReservationsFromScript(), loadBatsFromScript(),
+        loadLivEtatsFromScript()])
       .then(() => { _sviFinLoaded = true; _sviBatsLoaded = true; _ensureDossierLinks(); renderSuiviPage(); }).catch(()=>{}); }
   // Suivi manuel : les fiches remplies à la main vivent dans leur propre feuille,
   // et les courses disent « en livraison » (règle de priorité P1) — sans ces deux
@@ -919,12 +920,25 @@ function showPage(id, btn, bnavBtn) {
   if (id==='messagerie')   { loadMessagerie(); _autoRefreshMessagerie(); }
   if (id==='patron')       { renderControlFinance(); renderPatronEncaissements(); renderPatronDashboard(); _autoRefreshPatron(); loadEncaissementsFromScript().then(renderPatronEncaissements).catch(()=>{}); }
   if (id==='journal')      { loadJournal(); }
-  if (id==='commandes')    { _ensureDossierLinks(); renderCommandes(); _lastCmdRefresh = 0; _autoRefreshCommandes(); _loadTachesQuietly().then(renderCommandes); }
+  // Idem au cockpit Commandes : `_buildCommandeRows` lit `_livStatut` pour dire
+  // « Livrée » et pour ranger une commande remise mais non soldée en créance.
+  if (id==='commandes')    { _ensureDossierLinks(); renderCommandes(); _lastCmdRefresh = 0; _autoRefreshCommandes(); _loadTachesQuietly().then(renderCommandes);
+    if (APPS_SCRIPT_URL) loadLivEtatsFromScript().then(renderCommandes).catch(()=>{}); }
   // Même lecture ici : c'est l'écran où le pointage du coursier se lit et se
   // pose. Il partait pourtant sur l'état chargé à la connexion — deux postes
   // ouverts sur la même tournée ne voyaient pas les mêmes courses faites.
-  if (id==='livraisons')   { renderLivraisons(); if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadReservationsFromScript(), loadLivEtatsFromScript()]).then(() => { updateDeliveryBadge(); renderLivraisons(); }).catch(()=>{}); }
-  if (id==='finances')     { _ensureDossierLinks(); renderFinances(); if (APPS_SCRIPT_URL) loadCommandesFromScript().then(() => { _ensureDossierLinks(); renderFinances(); }).catch(()=>{}); }
+  // `loadLivJournalFromScript` : les trajets des livreurs (panneau + impression)
+  // lisent le journal des mouvements, qui n'était chargé qu'à la CONNEXION — un
+  // poste resté ouvert ne voyait aucun départ ni retour pointé ailleurs.
+  if (id==='livraisons')   { renderLivraisons(); _lastLiveRefresh = 0;
+    if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadReservationsFromScript(),
+        loadLivEtatsFromScript(), loadLivJournalFromScript()])
+      .then(() => { _delivSig = _delivSig_(); updateDeliveryBadge(); renderLivraisons(); }).catch(()=>{}); }
+  // `loadLivEtatsFromScript` ici aussi : la colonne « Remis au client » et le
+  // rappel des créances lisent l'état terrain des livraisons (cf. _finDelivState),
+  // qui ne vit pas dans la commande. Sans cette lecture, l'écran et le rapport
+  // imprimé annonçaient « pas encore remis » une course pointée ailleurs.
+  if (id==='finances')     { _ensureDossierLinks(); renderFinances(); if (APPS_SCRIPT_URL) Promise.all([loadCommandesFromScript(), loadLivEtatsFromScript()]).then(() => { _ensureDossierLinks(); renderFinances(); }).catch(()=>{}); }
   if (id==='perf')         { _ensureDossierLinks(); renderPerf(); if (APPS_SCRIPT_URL) _loadTachesQuietly().then(() => { _ensureDossierLinks(); renderPerf(); }).catch(()=>{}); }
   if (id==='depenses')     { renderDepenses(); if (APPS_SCRIPT_URL) Promise.all([loadDepensesFromScript(), loadDossiers()]).then(() => renderDepenses()).catch(()=>renderDepenses()); }
   if (id==='catalogue')    { renderCatalogue();
@@ -19352,11 +19366,31 @@ async function _autoRefreshActivePage() {
   const onCal  = document.getElementById('page-calendrier')?.classList.contains('active');
   const onAttr = document.getElementById('page-attribution')?.classList.contains('active');
   const onProd = document.getElementById('page-production')?.classList.contains('active');
-  if (!onCal && !onAttr && !onProd) return;
+  const onLiv  = document.getElementById('page-livraisons')?.classList.contains('active');
+  if (!onCal && !onAttr && !onProd && !onLiv) return;
   if (!APPS_SCRIPT_URL) return;
   const now = Date.now();
   if (now - _lastLiveRefresh < 20000) return;
   _lastLiveRefresh = now;
+  // LIVRAISONS : le seul écran du POS où l'information arrive d'ailleurs sans
+  // jamais passer par la caisse. Un « Livrée / Remis au client » pointé sur un
+  // autre poste n'écrit que dans la feuille des états — la commande, elle, ne
+  // bouge pas. La page n'avait aucune boucle : un poste resté ouvert affichait
+  // et imprimait l'instantané de son ouverture. On relit, et on ne redessine
+  // que si un pointage a vraiment changé (cf. _delivRenduBloque pour ne pas
+  // arracher le rendu sous les doigts).
+  if (onLiv) {
+    try {
+      await Promise.all([loadLivEtatsFromScript(), loadLivJournalFromScript(),
+                         loadCommandesFromScript(), loadReservationsFromScript()]);
+      const sig = _delivSig_();
+      if (sig !== _delivSig) {
+        _delivSig = sig;
+        if (!_delivRenduBloque()) { updateDeliveryBadge(); renderLivraisons(); }
+      }
+    } catch(e) { /* silencieux — on garde les données locales */ }
+    return;
+  }
   // Calendrier : recharge commandes + réservations (source des événements) ET
   // l'état terrain des livraisons (ce qui ferme une case sans passer par la
   // caisse) puis re-rend. renderCalendrier ne remplace que les grilles
@@ -23403,10 +23437,13 @@ function _delivRenderTrajets(){
 }
 
 // Feuille A4 des trajets d'une journée — ce que le responsable classe ou archive.
-function printDelivTrajets(){
+async function printDelivTrajets(){
+  const w = _delivOpenPrintWin('width=1000,height=760', 'Trajets des livreurs');
+  if (!w) return;
+  await _delivRelireEtats();
   const jour    = _delivTrajetsDate || _todayISO();
   const groupes = _delivTrajets(jour);
-  if (!groupes.length) { showToast('Aucun trajet à imprimer pour cette journée', 'error'); return; }
+  if (!groupes.length) { _delivClosePrintWin(w); showToast('Aucun trajet à imprimer pour cette journée', 'error'); return; }
   const shop = (typeof shopConfig !== 'undefined' && shopConfig && shopConfig.name) || 'FOREVER MG';
   const d    = new Date(jour + 'T00:00:00');
   const dTxt = isNaN(d.getTime()) ? jour : d.toLocaleDateString('fr-FR', { weekday:'long', day:'2-digit', month:'long', year:'numeric' });
@@ -23422,9 +23459,8 @@ function printDelivTrajets(){
         <td class="b">${_pcokEsc(_livMouvLabel(c.issue))}</td><td>${_pcokEsc(c.note || '')}</td>
       </tr>`).join('')}</tbody>
     </table>`).join('');
-  const w = window.open('', '_blank', 'width=1000,height=760');
-  if (!w) { alert("Impression bloquée : autorisez les fenêtres pop-up pour ce site, puis réessayez."); return; }
   setTimeout(() => {
+    try { w.document.open(); } catch(e) {}
     w.document.write(`<html><head><meta charset="utf-8"><title>Trajets des livreurs — ${_pcokEsc(dTxt)}</title><style>
       @page{size:A4 portrait;margin:10mm}
       *{box-sizing:border-box}
@@ -23579,9 +23615,12 @@ function _delivAddrRecapTable(stops) {
 // tournée (zone puis échéance, ou ordre manuel), colonne Zone, colonnes vierges
 // (Livreur / Heure / Reçu par / ✓) pour le suivi terrain. Suit le filtre actif +
 // le filtre de zone éventuel.
-function printDelivAddresses() {
+async function printDelivAddresses() {
+  const w = _delivOpenPrintWin('width=1000,height=1200', 'Feuille de tournée');
+  if (!w) return;
+  await _delivRelireEtats();
   const stops = _delivTourStops();
-  if (!stops.length) { showToast('Aucune adresse de livraison à imprimer', 'error'); return; }
+  if (!stops.length) { _delivClosePrintWin(w); showToast('Aucune adresse de livraison à imprimer', 'error'); return; }
   const shop = (typeof shopConfig !== 'undefined' && shopConfig && shopConfig.name) || 'FOREVER MG';
   const origin = ((typeof shopConfig !== 'undefined' && shopConfig && shopConfig.address) || '').trim();
   const filterLbl = { ACTIVE: 'En cours', EN_ROUTE: 'En livraison', RETARD: 'En retard', AUJ: "Aujourd'hui", SEMAINE: 'Cette semaine', SANS_DATE: 'Sans date', A_ENCAISSER: 'À encaisser', TERMINE: 'Livrées', TOUS: 'Toutes' }[_delivState.filter] || '';
@@ -23606,9 +23645,8 @@ function printDelivAddresses() {
       </tr>`;
   }).join('');
 
-  const w = window.open('', '_blank', 'width=1000,height=1200');
-  if (!w) { alert("Impression bloquée : autorisez les fenêtres pop-up pour ce site, puis réessayez."); return; }
   setTimeout(() => {
+    try { w.document.open(); } catch(e) {}
     w.document.write(`<html><head><meta charset="utf-8"><title>Feuille de tournée — livraisons</title><style>
       @page{size:A4 portrait;margin:9mm}
       *{box-sizing:border-box}
@@ -23981,10 +24019,13 @@ function _ficheRenderRows(){
 }
 
 // Impression A4 paysage (10 colonnes : le carnet papier + la reprise des retours).
-function printFicheCoursier(){
+async function printFicheCoursier(){
+  const w = _delivOpenPrintWin('width=1000,height=1200', 'Fiche coursier');
+  if (!w) return;
+  await _delivRelireEtats();
   const rows   = _delivSelRows();
   const libres = _clibFor('coursier');
-  if (!rows.length && !libres.length) { showToast('Aucune course à imprimer', 'error'); return; }
+  if (!rows.length && !libres.length) { _delivClosePrintWin(w); showToast('Aucune course à imprimer', 'error'); return; }
   const shop  = (typeof shopConfig !== 'undefined' && shopConfig && shopConfig.name) || 'FOREVER MG';
   const dISO  = _ficheOpts.date || _todayISO();
   const d     = new Date(dISO + 'T00:00:00');
@@ -24019,9 +24060,8 @@ function printFicheCoursier(){
   const blanks = Array.from({ length: Math.max(0, Number(_ficheOpts.blanks) || 0) },
     () => `<tr class="blank">${'<td></td>'.repeat(10)}</tr>`).join('');
 
-  const w = window.open('', '_blank', 'width=1000,height=1200');
-  if (!w) { alert("Impression bloquée : autorisez les fenêtres pop-up pour ce site, puis réessayez."); return; }
   setTimeout(() => {
+    try { w.document.open(); } catch(e) {}
     w.document.write(`<html><head><meta charset="utf-8"><title>Fiche coursier — ${_pcokEsc(dTxt)}</title><style>
       @page{size:A4 landscape;margin:8mm}
       *{box-sizing:border-box}
@@ -24231,10 +24271,13 @@ function _remiseSyncTotals(){
 }
 
 // Impression A5 portrait — la petite fiche du carnet.
-function printFicheRemise(){
+async function printFicheRemise(){
+  const w = _delivOpenPrintWin('width=760,height=1000', 'Fiche de remise');
+  if (!w) return;
+  await _delivRelireEtats();
   const rows   = _delivSelRows();
   const libres = _clibFor('remise');
-  if (!rows.length && !libres.length) { showToast('Aucune course à imprimer', 'error'); return; }
+  if (!rows.length && !libres.length) { _delivClosePrintWin(w); showToast('Aucune course à imprimer', 'error'); return; }
   const shop = (typeof shopConfig !== 'undefined' && shopConfig && shopConfig.name) || 'FOREVER MG';
   const dISO = _remiseOpts.date || _todayISO();
   const d    = new Date(dISO + 'T00:00:00');
@@ -24268,9 +24311,8 @@ function printFicheRemise(){
   const blanks = Array.from({ length: Math.max(0, (Number(_remiseOpts.lignes) || 0) - used) },
     (_, i) => `<tr class="blank"><td class="c b">${used + i + 1}</td>${'<td></td>'.repeat(5)}</tr>`).join('');
 
-  const w = window.open('', '_blank', 'width=760,height=1000');
-  if (!w) { alert("Impression bloquée : autorisez les fenêtres pop-up pour ce site, puis réessayez."); return; }
   setTimeout(() => {
+    try { w.document.open(); } catch(e) {}
     w.document.write(`<html><head><meta charset="utf-8"><title>Fiche de remise — ${_pcokEsc(dTxt)}</title><style>
       @page{size:A5 portrait;margin:7mm}
       *{box-sizing:border-box}
@@ -24560,6 +24602,7 @@ function _delivToolbar(cnt) {
       <button class="pcok-iconbtn${_delivDiagOpen ? ' pcok-chip--active' : ''}" title="Diagnostic des retards — pourquoi chaque ligne est en retard, et ce qu'il y a à faire" onclick="toggleDelivDiag()">Diagnostic retards<span class="pcok-chip-n">${cnt('RETARD')}</span></button>
       <button class="pcok-iconbtn" title="Fiche coursier — imprimer les courses cochées" onclick="openFicheCoursier()">Fiche coursier<span class="pcok-chip-n" id="delivSelCount" style="display:${_delivSel.size ? '' : 'none'}">${_delivSel.size}</span></button>
       ${_DELIV_MONEY_ROLES.includes(currentUser?.role) ? `<button class="pcok-iconbtn" title="Fiche de remise A5 — détail des courses cochées et somme à remettre au comptable" onclick="openFicheRemise()">Fiche remise<span class="pcok-chip-n" id="delivSelCount2" style="display:${_delivSel.size ? '' : 'none'}">${_delivSel.size}</span></button>` : ''}
+      <button class="pcok-iconbtn" title="Relire les pointages posés sur les autres postes" onclick="delivActualiser()">Actualiser</button>
       <button class="pcok-iconbtn" title="Imprimer le planning de livraison" onclick="printLivraisons()">Imprimer</button>
     </div>
   </div>`;
@@ -24826,6 +24869,89 @@ function _delivProdInfo(dossierId, idx) {
   };
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// RELIRE LES POINTAGES AVANT D'IMPRIMER
+// ══════════════════════════════════════════════════════════════════════════
+// Un « Livrée / Remis au client » posé sur un AUTRE poste ne touche pas la
+// commande : le statut commercial reste `pending` et le pointage ne vit que
+// dans la feuille des états de livraison (cf. _delivLivree). Or cette feuille
+// n'était relue qu'à l'OUVERTURE de la page — la page Livraisons n'a jamais eu
+// de boucle de rafraîchissement. Une fiche imprimée une demi-heure plus tard
+// sortait donc avec l'instantané de l'ouverture : des courses déjà remises
+// repartaient sur la fiche coursier, et le planning les annonçait encore en
+// retard. Chaque impression de cet écran relit l'état AVANT de composer la
+// feuille, et remet l'écran d'accord avec le papier.
+//
+// ⚠️ La fenêtre d'impression s'ouvre AVANT l'attente : un window.open() appelé
+// après un `await` n'est plus rattaché au clic et le navigateur le bloque.
+function _delivOpenPrintWin(specs, titre) {
+  const w = window.open('', '_blank', specs);
+  if (!w) { alert("Impression bloquée : autorisez les fenêtres pop-up pour ce site, puis réessayez."); return null; }
+  try {
+    w.document.write('<html><head><meta charset="utf-8"><title>' + _pcokEsc(titre || 'Impression')
+      + '</title></head><body style="font:14px Arial,Helvetica,sans-serif;color:#78716c;padding:28px">'
+      + 'Actualisation des pointages de livraison…</body></html>');
+  } catch (e) { /* la fenêtre est réécrite ensuite de toute façon */ }
+  return w;
+}
+
+// Rien à imprimer après relecture : on ne laisse pas une fenêtre vide ouverte.
+function _delivClosePrintWin(w) { try { if (w) w.close(); } catch (e) {} }
+
+// Relecture FORCÉE des états : imprimer est un geste rare et délibéré, la garde
+// de 15 s de loadLivEtatsFromScript n'a pas à s'y appliquer. Les commandes et
+// réservations suivent (une finalisation en caisse vaut aussi « livrée », cf.
+// _delivLivree) mais gardent leur propre garde de 20 s, et la synchro par index
+// ne retélécharge que ce qui a bougé. Silencieux : mieux vaut imprimer le cache
+// que rien du tout quand le réseau manque.
+async function _delivRelireEtats() {
+  if (!APPS_SCRIPT_URL) return;
+  try {
+    await Promise.all([
+      loadLivEtatsFromScript({ force: true }),
+      loadLivJournalFromScript(),
+      loadCommandesFromScript(),
+      loadReservationsFromScript(),
+    ]);
+  } catch (e) { /* silencieux : on garde le cache local */ }
+  // L'écran doit dire la même chose que la feuille qui sort de l'imprimante.
+  try {
+    if (document.getElementById('page-livraisons')?.classList.contains('active')) {
+      _delivSig = _delivSig_();
+      renderLivraisons();
+    }
+  } catch (e) {}
+}
+
+// Bouton « Actualiser » de la barre d'outils : relire sans imprimer.
+async function delivActualiser() {
+  if (!APPS_SCRIPT_URL) { renderLivraisons(); return; }
+  await _delivRelireEtats();
+  showToast('Pointages de livraison actualisés');
+}
+
+// Signature de ce qui peut changer sans geste local : l'état terrain de chaque
+// course et le statut commercial des commandes. Sert à ne redessiner la page
+// que lorsqu'un pointage a réellement bougé.
+let _delivSig = '';
+function _delivSig_() {
+  const e = Object.keys(livEtats).sort()
+    .map(k => k + '=' + (livEtats[k] && livEtats[k].statut || '')).join(',');
+  const c = Array.isArray(commandes) ? commandes.map(x => x.id + ':' + (x.status || '')).join(',') : '';
+  return e + '##' + c;
+}
+
+// Un rendu arraché sous les doigts coûte plus cher qu'un rafraîchissement
+// différé de 20 s : on s'abstient tant qu'un tiroir ou un modal est ouvert, ou
+// que le curseur est dans un champ de saisie.
+function _delivRenduBloque() {
+  if (document.querySelector('.pcok-drawer.open')) return true;
+  if (document.querySelector('.modal.open, .modal-overlay.open')) return true;
+  const a = document.activeElement;
+  if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName || '')) return true;
+  return false;
+}
+
 // ── Impression : planning de livraison (A4 paysage, groupé par date d'échéance,
 // retards visibles, colonnes vides à remplir à la main pour le suivi terrain).
 // Fiche planning A4 paysage, partagée par le planning de LIVRAISON et le planning
@@ -24836,7 +24962,7 @@ function _delivProdInfo(dossierId, idx) {
 //   showDates : ajoute « Prod. prévue » et « Livraison client » — les deux dates
 //               de l'échéancier en clair, pour la fiche qui part sur le terrain.
 //   unite     : le mot compté dans l'en-tête de chaque groupe de date.
-function _planningImprime({ rows, titre, sousTitre, showMoney, showProd, showDates, unite }) {
+function _planningImprime({ rows, titre, sousTitre, showMoney, showProd, showDates, unite, win }) {
   const shop = (typeof shopConfig !== 'undefined' && shopConfig && shopConfig.name) || 'FOREVER MG';
   const mot  = unite || 'livraison';
 
@@ -24877,9 +25003,10 @@ function _planningImprime({ rows, titre, sousTitre, showMoney, showProd, showDat
     return `<tr class="grp"><td colspan="${cols}">${meta.label}${meta.tag ? ` — ${meta.tag}` : ''} · ${g.rows.length} ${mot}(s)</td></tr>${rws}`;
   }).join('');
 
-  const w = window.open('', '_blank', 'width=1200,height=900');
+  const w = win || window.open('', '_blank', 'width=1200,height=900');
   if (!w) { alert("Impression bloquée : autorisez les fenêtres pop-up pour ce site, puis réessayez."); return; }
   setTimeout(() => {
+    try { w.document.open(); } catch(e) {}
     w.document.write(`<html><head><meta charset="utf-8"><title>${titre}</title><style>
       @page{size:A4 landscape;margin:8mm}
       *{box-sizing:border-box}
@@ -24924,9 +25051,12 @@ function _planningImprime({ rows, titre, sousTitre, showMoney, showProd, showDat
   }, 200);
 }
 
-function printLivraisons() {
+async function printLivraisons() {
+  const w = _delivOpenPrintWin('width=1200,height=900', 'Planning de livraison');
+  if (!w) return;
+  await _delivRelireEtats();
   const rows = _delivSortRows(_delivFilterRows(_delivBuildRows()));
-  if (!rows.length) { showToast('Aucune livraison à imprimer', 'error'); return; }
+  if (!rows.length) { _delivClosePrintWin(w); showToast('Aucune livraison à imprimer', 'error'); return; }
   const filterLbl = { ACTIVE: 'En cours', EN_ROUTE: 'En livraison', RETARD: 'En retard', AUJ: "Aujourd'hui", SEMAINE: 'Cette semaine', SANS_DATE: 'Sans date', A_ENCAISSER: 'À encaisser', TERMINE: 'Livrées', TOUS: 'Toutes' }[_delivState.filter] || '';
   const modeLbl = _delivState.mode === 'all' ? 'tous modes' : (_delivState.mode === 'livraison' ? 'livraison' : 'retrait');
   const late = rows.filter(_delivLate).length;
@@ -24940,6 +25070,7 @@ function printLivraisons() {
     showProd: false,
     showDates: true,
     unite: 'livraison',
+    win: w,
   });
 }
 
@@ -25017,9 +25148,12 @@ function printPlanningProduction(filtre) {
 }
 
 // Impression d'un bon de livraison individuel (avec zones à signer pour le suivi manuel).
-function _delivPrintOne(kind, id) {
+async function _delivPrintOne(kind, id) {
+  const w = _delivOpenPrintWin('width=900,height=1000', 'Bon de livraison');
+  if (!w) return;
+  await _delivRelireEtats();
   const r = _delivBuildRows().find(x => x.kind === kind && String(x.id) === String(id));
-  if (!r) return;
+  if (!r) { _delivClosePrintWin(w); showToast('Course introuvable : la liste a changé', 'error'); return; }
   const showMoney = _DELIV_MONEY_ROLES.includes(currentUser?.role);
   const shop = (typeof shopConfig !== 'undefined' && shopConfig && shopConfig.name) || 'FOREVER MG';
   const items = (r.items || []).map(i => `<tr><td>${i.name}</td><td class="c">${i.qty || 1}</td>${showMoney ? `<td class="r">${fmt((Number(i.price) || 0) * (Number(i.qty) || 1))}</td>` : ''}</tr>`).join('')
@@ -25045,7 +25179,7 @@ function _delivPrintOne(kind, id) {
       <div style="flex:1">Reçu par (nom + signature) :<br><br>___________________________________</div>
     </div>
     <div class="foot">Bon de livraison — suivi manuel des sorties</div>`;
-  _pcfOpenReportWindow(body, 'Bon de livraison — ' + r.ref);
+  _pcfOpenReportWindow(body, 'Bon de livraison — ' + r.ref, w);
 }
 
 // Badge nav Livraisons : nb de livraisons en cours dues sous 1 jour (retard/auj./demain).
@@ -30290,10 +30424,11 @@ function exportControlFinanceCSV(){
   showToast('Export CSV généré');
 }
 
-function _pcfOpenReportWindow(bodyHtml, title){
-  const w = window.open('', '_blank', 'width=900,height=1000');
+function _pcfOpenReportWindow(bodyHtml, title, win){
+  const w = win || window.open('', '_blank', 'width=900,height=1000');
   if (!w){ alert("Impression bloquée : autorisez les fenêtres pop-up pour ce site, puis réessayez."); return; }
   setTimeout(() => {
+    try { w.document.open(); } catch(e) {}
     w.document.write(`<html><head><meta charset="utf-8"><title>${title}</title><style>
       @page{size:A4;margin:14mm}
       *{box-sizing:border-box}
