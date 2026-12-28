@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '280 · 2026-12-28';
+const APP_VERSION = '281 · 2026-12-28';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -37244,8 +37244,19 @@ function _ensFiltresHtml(){
         ${_ensStatut === s.code ? 'style="background:' + s.bg + ';border-color:' + s.c + ';color:' + s.c + '"' : ''}>
         ${_ensEsc(s.label)} <span class="ens-pill-n">${compte(s.code)}</span>
       </button>`)).join('');
+  // Les commandes etiquetees ne sont pas un statut de chantier : elles ont leur
+  // propre pastille, sinon on ne pourrait pas les isoler pour les traiter en serie.
+  const nSans = _ensCmdsSansChantier().length;
+  const pillSans = nSans ? `
+      <button class="ens-pill${_ensStatut === 'SANS_CHANTIER' ? ' ens-pill--on' : ''}"
+        onclick="ensSetStatut('SANS_CHANTIER')"
+        title="Commandes etiquetees pose pour lesquelles aucun chantier n'est ouvert"
+        ${_ensStatut === 'SANS_CHANTIER' ? 'style="background:#fef3c7;border-color:#d97706;color:#b45309"' : ''}>
+        Sans chantier <span class="ens-pill-n">${nSans}</span>
+      </button>` : '';
+
   return `<div class="ens-bar">
-    <div class="ens-pills">${pills}</div>
+    <div class="ens-pills">${pills}${pillSans}</div>
     <div class="ens-tools">
       <input id="ensSearch" class="ens-search" type="search" value="${_ensEsc(_ensSearch)}"
              oninput="ensSetSearch(this.value)" placeholder="Client, site, adresse, réf. commande…">
@@ -37304,6 +37315,52 @@ function _ensCarteHtml(e){
   </div>`;
 }
 
+// Les commandes etiquetees vues depuis le REGISTRE, passees aux memes filtres
+// que les chantiers. Un statut de chantier (A_METRER, PRETE…) les exclut : elles
+// n en ont pas, puisque personne n a encore ouvert leur dossier.
+function _ensCmdRows(){
+  if (_ensStatut && _ensStatut !== 'SANS_CHANTIER') return [];
+  const q = _ensSearch.trim().toLowerCase();
+  return _ensCmdsSansChantier()
+    .filter(c => {
+      if (!q) return true;
+      const arts = (Array.isArray(c.items) ? c.items : []).map(i => String(i && i.name || '')).join(' ');
+      const ref  = (typeof _cmdRef === 'function') ? _cmdRef(c) : '';
+      return [c.clientName, c.clientContact, c.adresseLivraison, arts, ref]
+        .join(' ').toLowerCase().includes(q);
+    })
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+}
+
+// Carte ambre : ce n est pas un chantier, c est une commande qui en demande un.
+function _ensCarteCmdHtml(c){
+  const items = Array.isArray(c.items) ? c.items : [];
+  const arts  = items.map(i => String(i && i.name || '')).filter(Boolean);
+  const ref   = (typeof _cmdRef === 'function') ? _cmdRef(c) : String(c.id || '');
+  const peut  = _ensPeutEcrire();
+  const livr  = String(c.dateLivraison || '').trim();
+  const fini  = /termin/i.test(String(c.statut || c.status || ''));
+  return `<div class="ens-card ens-card--cmd">
+    <div class="ens-card-top">
+      <div class="ens-card-id">
+        <div class="ens-card-site">${_ensEsc(c.adresseLivraison || c.clientName || 'Lieu a preciser')}</div>
+        <div class="ens-card-cli">${_ensEsc(c.clientName || '—')}${c.clientContact ? ' · ' + _ensEsc(c.clientContact) : ''}</div>
+      </div>
+      <span class="ens-badge" style="background:#fef3c7;color:#b45309">Sans chantier</span>
+    </div>
+    <div class="ens-card-meta">${_ensEsc(ref)}${fini ? ' · commande terminee' : ''}${arts.length ? ' · ' + _ensEsc(arts[0]) + (arts.length > 1 ? ' +' + (arts.length - 1) : '') : ''}</div>
+    <div class="ens-rdv ens-rdv--none" style="background:#fef3c7;color:#b45309">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      ${livr ? 'Livraison promise le <b>' + _ensEsc(_dispDate(livr) || livr) + '</b> — aucun chantier ouvert'
+             : 'Aucune date de livraison, et aucun chantier ouvert'}
+    </div>
+    ${peut ? `<div class="ens-card-act">
+      <button class="ens-b ens-b--pri" onclick="insChantierDepuisCmd('${_ensEsc(String(c.id))}')">
+        Ouvrir le chantier</button>
+    </div>` : ''}
+  </div>`;
+}
+
 function renderEnseignes(){
   _ensInjectStyle();
   const host = document.getElementById('ensContainer');
@@ -37321,15 +37378,16 @@ function renderEnseignes(){
   }
 
   const rows = _ensRows();
+  const cmdRows = _ensCmdRows();
   // Une liste vide ne dit pas la même chose selon la cause : rien n'est encore
   // chargé, rien n'existe, ou le filtre ne laisse rien passer. Les confondre
   // ferait croire à un registre vide alors que la lecture a échoué.
   let corps;
-  if (!rows.length){
+  if (!rows.length && !cmdRows.length){
     const cause = !_ensLoaded && APPS_SCRIPT_URL
       ? { t:'Chargement des chantiers…', s:'La feuille Enseignes est en cours de lecture.' }
       : (_ensStatut || _ensSearch)
-        ? { t:'Aucun chantier pour ce filtre', s:'Changez de statut ou videz la recherche.' }
+        ? { t:'Rien pour ce filtre', s:'Changez de statut ou videz la recherche.' }
         : { t:'Aucun chantier d\u2019enseigne', s:'Créez-en un depuis une commande, ou librement pour un SAV.' };
     corps = `<div class="ens-empty">
       <div class="ens-empty-i">
@@ -37339,11 +37397,18 @@ function renderEnseignes(){
       <p class="ens-empty-s">${_ensEsc(cause.s)}</p>
     </div>`;
   } else {
-    corps = `<div class="ens-grid">${rows.map(_ensCarteHtml).join('')}</div>`;
+    // Les chantiers d'abord : un dossier ouvert prime sur une commande qui attend.
+    corps = `<div class="ens-grid">${rows.map(_ensCarteHtml).join('')}${cmdRows.map(_ensCarteCmdHtml).join('')}</div>`;
   }
 
+  const nb = (n, mot) => n + ' ' + mot + (n > 1 ? 's' : '');
+  const compte = [
+    rows.length    ? nb(rows.length, 'chantier') + (rows.length > 1 ? ' affichés' : ' affiché') : '',
+    cmdRows.length ? nb(cmdRows.length, 'commande') + ' en attente de chantier' : ''
+  ].filter(Boolean).join(' · ') || '0 chantier affiché';
+
   host.innerHTML = _ensKpiHtml() + _ensFiltresHtml()
-    + `<div class="ens-count">${rows.length} chantier${rows.length > 1 ? 's' : ''} affiché${rows.length > 1 ? 's' : ''}</div>`
+    + `<div class="ens-count">${compte}</div>`
     + corps;
 }
 
@@ -37649,7 +37714,7 @@ function _insPolesPose(){
 // Les commandes a poser : etiquetees, non annulees, datees, et pas encore
 // reprises par un chantier. Les TERMINEES restent — ce sont elles qui peuplent
 // les mois passes, et c'est precisement ce que Gino cherchait.
-function _insCmdsAPoser(){
+function _ensCmdsSansChantier(){
   const cles = _insPolesPose();
   if (!cles.length) return [];
   const suivies = {};
@@ -37661,8 +37726,15 @@ function _insCmdsAPoser(){
     if (!c.poles.some(x => cles.indexOf(String(x)) !== -1)) return false;
     if (/annul/i.test(String(c.statut || c.status || ''))) return false;
     if (suivies[String(c.id)]) return false;   // un chantier existe : lui seul fait foi
-    return !!String(c.dateLivraison || '').trim();
+    return true;
   });
+}
+
+// Le CALENDRIER exige en plus une date : une commande sans date de livraison n a
+// aucune case ou se poser. Le REGISTRE, lui, doit la montrer quand meme — c est
+// precisement un dossier qu on risque d oublier.
+function _insCmdsAPoser(){
+  return _ensCmdsSansChantier().filter(c => !!String(c.dateLivraison || '').trim());
 }
 
 // La date retenue est celle promise au CLIENT : c'est le jour ou l'enseigne doit
@@ -38425,7 +38497,10 @@ function _ensInjectStyle(){
     padding:46px 20px;text-align:center}
   .ens-empty-i{width:48px;height:48px;border-radius:13px;background:#f5f5f4;display:flex;
     align-items:center;justify-content:center;color:#a8a29e;margin-bottom:11px}
-  .ins-chip--cmd{background:#fef3c7;border-left-color:#d97706;border:1px dashed #d97706;
+  .ens-card--cmd{border-color:#d97706;border-style:dashed;background:#fffbf5}
+  .ens-card--cmd .ens-card-site{color:#78716c}
+  .ens-card-act{margin-top:10px;display:flex;justify-content:flex-end}
+    .ins-chip--cmd{background:#fef3c7;border-left-color:#d97706;border:1px dashed #d97706;
     border-left-width:3px;border-left-style:solid}
   .ins-chip--cmd:disabled{cursor:default;opacity:.85}
     .ens-empty--grand{padding:54px 20px;background:#fff;border:1px solid #e5e3df;border-radius:12px}
