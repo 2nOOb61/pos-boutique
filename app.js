@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '278 · 2026-12-28';
+const APP_VERSION = '279 · 2026-12-28';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -37584,7 +37584,10 @@ async function ensEnregistrer(){
   const i = enseignes.findIndex(x => String(x.id) === String(fiche.id));
   if (i >= 0) enseignes[i] = Object.assign({}, enseignes[i], fiche);
   else enseignes.push(Object.assign({ timestamp:new Date().toISOString() }, fiche));
+  // Le chantier peut etre cree depuis la page Installations (etat de premier pas) :
+  // ne rafraichir que la page Enseignes y laisserait l'ecran inchange.
   renderEnseignes();
+  try { if (document.getElementById('page-installations').classList.contains('active')) renderInstallations(); } catch(e){}
   closeModal('ensModal');
 
   if (!APPS_SCRIPT_URL){ showToast('Hors connexion : le chantier n\u2019est pas partagé', 'error'); return; }
@@ -37858,6 +37861,28 @@ function _insChargeHtml(mois){
   </div>`;
 }
 
+// Rien du tout : aucun chantier, aucune intervention. Montrer une grille de 31
+// cases vides ne dit pas ce qui manque, et la bande « aucune intervention » tombe
+// SOUS la grille, donc hors de l'écran — c'est exactement ce qu'on a vu le
+// 28/12/2026 : « rien ne s'affiche ». On prend la main avant le calendrier et on
+// dit l'ordre des choses, parce qu'une pose ne se planifie pas dans le vide : elle
+// se planifie DEPUIS un chantier.
+function _insPremierPasHtml(){
+  const peut = _ensPeutEcrire();
+  return `<div class="ens-empty ens-empty--grand">
+    <div class="ens-empty-i">
+      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="10" rx="2"/><line x1="12" y1="14" x2="12" y2="21"/><line x1="8" y1="21" x2="16" y2="21"/></svg>
+    </div>
+    <p class="ens-empty-t">Aucun chantier enregistré</p>
+    <p class="ens-empty-s">Une pose se planifie depuis un chantier. Créez d'abord l'enseigne —
+      le client, le site, ce qu'on installe — puis fixez la date et l'équipe.</p>
+    ${peut ? `<button class="ens-b ens-b--pri" style="margin-top:14px" onclick="ensOuvrir('')">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      Créer le premier chantier</button>`
+    : `<p class="ens-empty-s" style="margin-top:10px">Un commercial ou le chef d'atelier doit d'abord l'enregistrer.</p>`}
+  </div>`;
+}
+
 function renderInstallations(){
   _ensInjectStyle();
   const host = document.getElementById('insContainer');
@@ -37865,10 +37890,13 @@ function renderInstallations(){
   if (!_insVue) _insVue = (window.innerWidth <= 760) ? 'liste' : 'mois';
   const mois = _insMoisAffiche();
 
+  // Planifier sans chantier ouvrirait un modal dont la liste serait vide.
+  const vierge = _ensLoaded && !enseignes.length && !installations.length;
+
   const acts = document.getElementById('insTopActions');
   if (acts){
     acts.innerHTML = `
-      ${_insPeutPlanifier() ? `<button class="ens-b ens-b--pri" onclick="insOuvrir('')">
+      ${_insPeutPlanifier() && !vierge ? `<button class="ens-b ens-b--pri" onclick="insOuvrir('')">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         Planifier</button>` : ''}
       <button class="ens-b ens-b--ghost" onclick="insImprimer()" title="Imprimer le planning du mois">
@@ -37877,6 +37905,12 @@ function renderInstallations(){
       <button class="ens-b ens-b--ghost" onclick="insRefresh()" title="Relire la feuille Installations">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
         Actualiser</button>`;
+  }
+
+  if (vierge){
+    host.innerHTML = _insPremierPasHtml();
+    _insMajBadge();
+    return;
   }
 
   const corps = (_insVue === 'liste')
@@ -38303,6 +38337,7 @@ function _ensInjectStyle(){
     padding:46px 20px;text-align:center}
   .ens-empty-i{width:48px;height:48px;border-radius:13px;background:#f5f5f4;display:flex;
     align-items:center;justify-content:center;color:#a8a29e;margin-bottom:11px}
+  .ens-empty--grand{padding:54px 20px;background:#fff;border:1px solid #e5e3df;border-radius:12px}
   .ens-empty-t{font-size:14px;font-weight:600;color:#78716c;margin:0}
   .ens-empty-s{font-size:12px;color:#a8a29e;margin:3px 0 0}
 
