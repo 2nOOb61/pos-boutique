@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '276 · 2026-12-28';
+const APP_VERSION = '277 · 2026-12-28';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -37032,9 +37032,17 @@ function _ensStatutConf(code){
 
 // Les types d'enseigne de la maison. Repris de la famille « Enseignes & caissons »
 // du catalogue : ce sont les mots que les commerciaux écrivent déjà.
+// « Plaque / signalétique » et non « Panneau / plaque » : mesuré sur les 1 735
+// libellés d'articles du classeur, la famille « Plaques & signalétique » pèse 111
+// articles — plus que les 76 enseignes — et c'est bien du travail qui se pose sur
+// site. Le mot « signalétique » n'est quasi jamais tapé par les commerciaux (2 fois
+// sur 1 735, ils écrivent « plaque »), raison de plus pour qu'il figure ICI, dans la
+// liste qu'on leur présente. « Plaque par étage / numérotation » est séparé parce que
+// ça ne s'embarque pas pareil : une série de petites plaques à répartir sur plusieurs
+// niveaux, hôtel ou bureau, n'est pas une plaque unique à fixer en façade.
 const _ENS_TYPES = ['Enseigne lumineuse','Caisson lumineux','Lettres découpées',
-  'Totem','Panneau / plaque','Habillage de façade','Claustra','Comptoir',
-  'Bâche / banderole','Autre'];
+  'Totem','Plaque / signalétique','Plaque par étage / numérotation',
+  'Habillage de façade','Claustra','Comptoir','Bâche / banderole','Autre'];
 
 // Comment ça tient. Ça décide le matériel que l'équipe embarque — c'est la
 // première question du poseur quand on lui donne un chantier.
