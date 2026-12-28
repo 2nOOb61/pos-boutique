@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '277 · 2026-12-28';
+const APP_VERSION = '278 · 2026-12-28';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -318,7 +318,7 @@ const PAGE_LABELS = {
   suivi:           'Suivi commande',
   'suivi-manuel':  'Suivi manuel (fiche atelier)',
   enseignes:       'Enseignes (chantiers)',
-  installations:   'Installations (planning de pose)',
+  installations:   'Installation sur site (planning de pose)',
   tableau:         'Tableau des tâches (Kanban)',
   messagerie:      'Messagerie',
   config:          'Configuration (admin)',
@@ -38375,6 +38375,13 @@ function _ensInjectStyle(){
      flex-basis, pas de width — une règle qui ne pose que width est ignorée et le
      modal reste à la taille par défaut de l'app (460 px), trop étroite pour une
      fiche à deux colonnes. Les deux sont donc posées ensemble. */
+  /* Le badge « retours à saisir » vit désormais HORS du libellé de nav : dedans, il
+     tombait sous l'overflow:hidden du libellé, mesuré à 150 px de contenu pour 142 px
+     visibles une fois « Installation sur site » en place — et comme il est placé après
+     le texte, c'est LUI qui se faisait rogner, donc précisément le compteur qui alerte.
+     En le sortant, il faut lui rendre à la main ce que .sidebar.collapsed faisait pour
+     lui quand il était à l'intérieur. */
+  .sidebar.collapsed #navInsBadge{opacity:0;pointer-events:none}
   #ensModal .modal,#insModal .modal{width:660px;flex-basis:660px;max-width:95vw;
     max-height:88vh;overflow-y:auto}
   .ens-ctx{padding:11px 13px;background:#e8f4f0;border-radius:10px;margin-bottom:14px}
