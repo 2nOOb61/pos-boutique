@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '279 · 2026-12-28';
+const APP_VERSION = '280 · 2026-12-28';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -37626,6 +37626,83 @@ function _insVisibles(){
     .filter(i => !_insEquipeF || (i.equipe || []).includes(_insEquipeF));
 }
 
+// ── Les commandes etiquetees « pose », vues depuis le calendrier ────────────
+// Gino, le 28/12/2026 : « dans le calendrier je ne vois pas dans les anciens mois
+// les anciennes enseignes a poser », puis « affiche tout ca des qu'une etiquette
+// comporte Enseignes et signaletiques ». Il avait raison et le module avait tort :
+// une commande ainsi etiquetee est un travail qui finira sur une facade, et le
+// calendrier l'ignorait tant que personne n'avait ressaisi a la main, dans la
+// feuille Enseignes, ce que la commande disait deja. Resultat : 49 commandes
+// etiquetees, et un calendrier vide.
+//
+// On ne code pas la cle du pole en dur : la liste est configurable
+// (shopConfig.poles) et Gino en cree. On retient tout pole dont le LIBELLE parle
+// d'enseigne, de signaletique, de pose ou d'installation — ainsi le 6e pole
+// « Installation sur site » entre aussi, sans rien recabler le jour ou il servira.
+function _insPolesPose(){
+  const liste = (typeof ATELIER_POLES !== 'undefined' && Array.isArray(ATELIER_POLES)) ? ATELIER_POLES : [];
+  const parle = (t) => /enseigne|signal|pose|installation/i.test(
+    String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
+  return liste.filter(p => p && (parle(p.label) || parle(p.key))).map(p => String(p.key));
+}
+
+// Les commandes a poser : etiquetees, non annulees, datees, et pas encore
+// reprises par un chantier. Les TERMINEES restent — ce sont elles qui peuplent
+// les mois passes, et c'est precisement ce que Gino cherchait.
+function _insCmdsAPoser(){
+  const cles = _insPolesPose();
+  if (!cles.length) return [];
+  const suivies = {};
+  (Array.isArray(enseignes) ? enseignes : []).forEach(e => {
+    if (e && e.commandeId) suivies[String(e.commandeId)] = 1;
+  });
+  return (Array.isArray(commandes) ? commandes : []).filter(c => {
+    if (!c || !Array.isArray(c.poles) || !c.poles.length) return false;
+    if (!c.poles.some(x => cles.indexOf(String(x)) !== -1)) return false;
+    if (/annul/i.test(String(c.statut || c.status || ''))) return false;
+    if (suivies[String(c.id)]) return false;   // un chantier existe : lui seul fait foi
+    return !!String(c.dateLivraison || '').trim();
+  });
+}
+
+// La date retenue est celle promise au CLIENT : c'est le jour ou l'enseigne doit
+// etre en place chez lui, donc le jour ou la pose se joue.
+function _insCmdParJour(mois){
+  const map = {};
+  _insCmdsAPoser().forEach(c => {
+    const d = String(c.dateLivraison || '').slice(0, 10);
+    if (d.slice(0, 7) !== mois) return;
+    (map[d] = map[d] || []).push(c);
+  });
+  Object.keys(map).forEach(d => map[d].sort((a, b) =>
+    String(a.clientName || '').localeCompare(String(b.clientName || ''))));
+  return map;
+}
+
+function _insChipCmdHtml(c){
+  const fini = /termin/i.test(String(c.statut || c.status || ''));
+  const items = Array.isArray(c.items) ? c.items : [];
+  const art = (items[0] && items[0].name) ? String(items[0].name) : '';
+  const peut = _ensPeutEcrire();
+  const ref = (typeof _cmdRef === 'function') ? _cmdRef(c) : String(c.id || '');
+  return `<button class="ins-chip ins-chip--cmd${fini ? ' ins-chip--fait' : ''}"
+      ${peut ? `onclick="insChantierDepuisCmd('${_ensEsc(String(c.id))}')"` : 'disabled'}
+      title="${_ensEsc(ref + ' · ' + (c.clientName || '') + ' · ' + art + (fini ? ' · commande terminee' : ''))}">
+    <span class="ins-chip-h" style="color:#b45309">a poser</span>
+    <span class="ins-chip-c">${_ensEsc(c.clientName || '—')}</span>
+    <span class="ins-chip-l">${_ensEsc(art)}${items.length > 1 ? ' +' + (items.length - 1) : ''}</span>
+    <span class="ins-chip-e ins-chip-e--vide">${fini ? 'terminee — pas de chantier' : 'pas encore de chantier'}</span>
+  </button>`;
+}
+
+// Ouvrir la fiche chantier deja remplie par la commande : c'est tout l'interet
+// du rattachement, ne pas retaper le client et l'adresse.
+function insChantierDepuisCmd(id){
+  if (!_ensPeutEcrire()){ showToast('Vous n\u2019avez pas le droit d\u2019ouvrir un chantier', 'error'); return; }
+  ensOuvrir('');
+  try { ensCmdChoisir(id); } catch(e){}
+}
+
 function _insParJour(mois){
   const map = {};
   _insVisibles().forEach(i => {
@@ -37654,7 +37731,9 @@ function _insKpiHtml(mois){
   const duMois = _insVisibles().filter(i => String(i.date).slice(0, 7) === mois);
   const auj = _ensToday();
   const aujList = _insVisibles().filter(i => i.date === auj);
-  const aPlan = _ensAPlanifier().length;
+  // Une commande etiquetee sans chantier attend elle aussi une date : l'ignorer
+  // afficherait « 0 a planifier » au-dessus d'un calendrier plein de « a poser ».
+  const aPlan = _ensAPlanifier().length + _insCmdsAPoser().length;
   const retours = _insRetoursASaisir().length;
   const carte = (label, val, sous, accent) => `
     <div class="ens-kpi"${accent ? ' style="border-color:' + accent + '"' : ''}>
@@ -37727,6 +37806,7 @@ function _insGrilleHtml(mois){
   // Lundi en tête (getDay rend 0 pour dimanche).
   const decal = (premier.getDay() + 6) % 7;
   const parJour = _insParJour(mois);
+  const cmdParJour = _insCmdParJour(mois);
   const auj = _ensToday();
   const peut = _insPeutPlanifier();
 
@@ -37735,15 +37815,16 @@ function _insGrilleHtml(mois){
   for (let j = 1; j <= nbJours; j++){
     const ymd = mois + '-' + String(j).padStart(2, '0');
     const items = parJour[ymd] || [];
+    const cmds  = cmdParJour[ymd] || [];
     const estAuj = ymd === auj;
     const dow = new Date(y, m - 1, j).getDay();
     cells += `<div class="ins-cell${estAuj ? ' ins-cell--auj' : ''}${(dow === 0) ? ' ins-cell--dim' : ''}">
       <div class="ins-cell-h">
         <span class="ins-cell-j">${j}</span>
-        ${items.length ? `<span class="ins-cell-n">${items.length}</span>` : ''}
+        ${(items.length + cmds.length) ? `<span class="ins-cell-n">${items.length + cmds.length}</span>` : ''}
         ${peut ? `<button class="ins-add" onclick="insOuvrir('','','${ymd}')" title="Planifier une intervention le ${_ensEsc(_dispDate(ymd))}">+</button>` : ''}
       </div>
-      <div class="ins-cell-b">${items.map(_insChipHtml).join('')}</div>
+      <div class="ins-cell-b">${items.map(_insChipHtml).join('')}${cmds.map(_insChipCmdHtml).join('')}</div>
     </div>`;
   }
   const jours = ['Lun','Mar','Mer','Jeu','Ven','Sam','Dim'];
@@ -37757,15 +37838,21 @@ function _insGrilleHtml(mois){
 }
 
 function _insListeHtml(mois){
-  const parJour = _insParJour(mois);
-  const jours = Object.keys(parJour).sort();
+  const parJour    = _insParJour(mois);
+  const cmdParJour = _insCmdParJour(mois);
+  // La liste est la SEULE vue sous 760 px : si elle ignorait les commandes
+  // etiquetees, le telephone resterait aveugle a ce que le mois affiche.
+  const jours = [...new Set(Object.keys(parJour).concat(Object.keys(cmdParJour)))].sort();
   if (!jours.length) return _insVideHtml(mois);
-  return `<div class="ins-liste">${jours.map(d => `
+  return `<div class="ins-liste">${jours.map(d => {
+    const items = parJour[d] || [], cmds = cmdParJour[d] || [];
+    return `
     <div class="ins-lj">
       <div class="ins-lj-t">${_ensEsc(new Date(d + 'T00:00:00').toLocaleDateString('fr-FR', { weekday:'long', day:'numeric', month:'long' }))}
-        <span class="ens-pill-n">${parJour[d].length}</span></div>
-      <div class="ins-lj-b">${parJour[d].map(_insChipHtml).join('')}</div>
-    </div>`).join('')}</div>`;
+        <span class="ens-pill-n">${items.length + cmds.length}</span></div>
+      <div class="ins-lj-b">${items.map(_insChipHtml).join('')}${cmds.map(_insChipCmdHtml).join('')}</div>
+    </div>`;
+  }).join('')}</div>`;
 }
 
 function _insVideHtml(mois){
@@ -37891,7 +37978,8 @@ function renderInstallations(){
   const mois = _insMoisAffiche();
 
   // Planifier sans chantier ouvrirait un modal dont la liste serait vide.
-  const vierge = _ensLoaded && !enseignes.length && !installations.length;
+  const vierge = _ensLoaded && !enseignes.length && !installations.length
+                 && !_insCmdsAPoser().length;
 
   const acts = document.getElementById('insTopActions');
   if (acts){
@@ -38337,7 +38425,10 @@ function _ensInjectStyle(){
     padding:46px 20px;text-align:center}
   .ens-empty-i{width:48px;height:48px;border-radius:13px;background:#f5f5f4;display:flex;
     align-items:center;justify-content:center;color:#a8a29e;margin-bottom:11px}
-  .ens-empty--grand{padding:54px 20px;background:#fff;border:1px solid #e5e3df;border-radius:12px}
+  .ins-chip--cmd{background:#fef3c7;border-left-color:#d97706;border:1px dashed #d97706;
+    border-left-width:3px;border-left-style:solid}
+  .ins-chip--cmd:disabled{cursor:default;opacity:.85}
+    .ens-empty--grand{padding:54px 20px;background:#fff;border:1px solid #e5e3df;border-radius:12px}
   .ens-empty-t{font-size:14px;font-weight:600;color:#78716c;margin:0}
   .ens-empty-s{font-size:12px;color:#a8a29e;margin:3px 0 0}
 
