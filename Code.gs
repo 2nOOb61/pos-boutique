@@ -19,7 +19,7 @@ const SHEET_ID = '1Lsf_OhhuKYlSE3S_OpJwzUEy78LBdFDj_1dmYuT70eo'; // ← votre ID
 //
 // La partie après le point médian décrit le dernier changement : elle sert à
 // l'humain qui lit la réponse, le numéro seul sert à la comparaison.
-const SERVER_VERSION = "17 · 2026-12-23 · index maigre des tâches : qui travaille sur un dossier, sans le plafond de 500";
+const SERVER_VERSION = "18 · 2026-12-28 · enseignes et installations : le chantier apres l atelier";
 
 // Feuilles existantes POS
 const SHEET_PRODUCTS     = 'Produits';
@@ -589,6 +589,11 @@ function doPost(e) {
     else if (action === 'deleteMatiere')     result = handleDeleteMatiere(data);
     else if (action === 'mouvementMatiere')  result = handleMouvementMatiere(data);
     else if (action === 'getMouvementsMatieres') result = handleGetMouvementsMatieres(data);
+    else if (action === 'getEnseignes')      result = handleGetEnseignes(data);
+    else if (action === 'saveEnseigne')      result = handleSaveEnseigne(data);
+    else if (action === 'saveInstallation')  result = handleSaveInstallation(data);
+    else if (action === 'setInstallationStatut') result = handleSetInstallationStatut(data);
+    else if (action === 'deleteInstallation')    result = handleDeleteInstallation(data);
     else result = { ok:false, error:'Action inconnue: ' + action };
 
     return jsonResp(result);
@@ -676,6 +681,10 @@ function doGet(e) {
       else if (action === 'saveMatiere')       result = handleSaveMatiere(data);
       else if (action === 'deleteMatiere')     result = handleDeleteMatiere(data);
       else if (action === 'mouvementMatiere')  result = handleMouvementMatiere(data);
+      else if (action === 'saveEnseigne')      result = handleSaveEnseigne(data);
+      else if (action === 'saveInstallation')  result = handleSaveInstallation(data);
+      else if (action === 'setInstallationStatut') result = handleSetInstallationStatut(data);
+      else if (action === 'deleteInstallation')    result = handleDeleteInstallation(data);
       else result = { ok:false, error:'Action payload inconnue: ' + action };
       return jsonResp(result);
     } catch(err) {
@@ -734,6 +743,7 @@ function doGet(e) {
     if (action === 'getMachineSessions') return jsonResp(handleGetMachineSessions(e.parameter));
     if (action === 'getMatieres')       return jsonResp(handleGetMatieres(e.parameter));
     if (action === 'getMouvementsMatieres') return jsonResp(handleGetMouvementsMatieres(e.parameter));
+    if (action === 'getEnseignes')      return jsonResp(handleGetEnseignes(e.parameter));
     return jsonResp({ ok:false, error:'Action GET inconnue: ' + action });
   } catch(err) {
     return jsonResp({ ok:false, error:'GET error: ' + err.message });
@@ -833,6 +843,10 @@ function initSheets() {
   // Stock matieres premieres de l'atelier (fiches + journal des mouvements)
   ensureSheet(ss, SHEET_MATIERES, MATIERE_HEADERS);
   ensureSheet(ss, SHEET_MVT_MATIERES, MVT_MATIERE_HEADERS);
+
+  // Chantiers d'enseignes + interventions de pose
+  ensureSheet(ss, SHEET_ENSEIGNES, ENSEIGNE_HEADERS);
+  ensureSheet(ss, SHEET_INSTALLATIONS, INSTALLATION_HEADERS);
 
   return { ok:true, message:'Feuilles initialisées ' };
 }
@@ -7728,4 +7742,351 @@ function handleSetupSuiviBat(data) {
            feuilles: [SHEET_SUIVI_BAT, SHEET_SUIVI_BAT_DOSS, SHEET_DRIVE_MAP],
            url: ss.getUrl() + '#gid=' + sh2.getSheetId(),
            message: 'Vue BAT posée : elle suit la feuille BATs par formules, sans déclencheur.' };
+}
+
+// ============================================================
+// ENSEIGNES & INSTALLATIONS — le chantier, après l'atelier
+// ============================================================
+// Une enseigne ne se termine pas à la sortie de l'atelier : il faut encore aller
+// la poser chez le client, avec une équipe, un véhicule et une adresse. C'est ce
+// bout-là que le POS ne savait pas tenir — il s'arrêtait à « Livré ».
+//
+// Deux feuilles, deux rôles :
+//  • Enseignes     = le CHANTIER (une ligne, réécrite sur place) : le client, le
+//                    site, le type d'enseigne, ses dimensions, sa fixation, et
+//                    où il en est. Elle porte la COMMANDE dont elle est issue —
+//                    client, articles et montants restent chez la commande, on
+//                    ne les recopie pas (un chantier libre, sans commande, est
+//                    accepté : un SAV sur une enseigne posée il y a deux ans n'a
+//                    pas de commande dans le POS).
+//  • Installations = les INTERVENTIONS (une ligne par visite, plusieurs par
+//                    chantier) : métrage, pose, SAV, dépose. C'est ce que le
+//                    calendrier affiche, et c'est là que vivent la date,
+//                    l'équipe et le lieu.
+//
+// Pourquoi deux feuilles et pas un JSON dans la ligne du chantier : le
+// calendrier interroge par JOURNÉE, pas par chantier. Un JSON obligerait à
+// relire tous les chantiers pour remplir une case du mois.
+//
+// ⚠️ Ce module n'avance AUCUN dossier de production et ne touche à AUCUNE
+// commande : poser une enseigne ne pointe pas une étape et n'encaisse rien.
+// Le reste à payer reste l'affaire de la commande (cf. la règle « Livré ne vaut
+// pas encaissé »).
+// ============================================================
+const SHEET_ENSEIGNES = 'Enseignes';
+const ENSEIGNE_HEADERS = ['ID','Timestamp','CommandeID','Client','Contact','Site',
+  'Adresse','Reperes','Type','Dimensions','Fixation','Electricite','Statut',
+  'Notes','CreePar','DateMAJ','MajPar'];
+
+const SHEET_INSTALLATIONS = 'Installations';
+const INSTALLATION_HEADERS = ['ID','EnseigneID','Type','Date','Heure','DureeH',
+  'Equipe','ChefPose','Vehicule','Lieu','Statut','Notes','CompteRendu','Photos',
+  'CreePar','CreeLe','MajPar','MajLe'];
+
+// Cycle de vie d'un chantier. Il est posé À LA MAIN : le POS ne peut pas le
+// déduire: « prête à poser » dépend d'un contrôle visuel que personne ne pointe.
+const ENSEIGNE_STATUTS_ = ['A_METRER','EN_PRODUCTION','PRETE','POSEE','SAV','ANNULEE'];
+// Nature d'une intervention. DEPOSE = on vient retirer (fin de bail, refonte).
+const INSTALLATION_TYPES_ = ['METRAGE','POSE','SAV','DEPOSE'];
+// REPORTEE n'est pas ANNULEE : la visite n'a pas eu lieu mais le chantier
+// attend toujours — c'est ce qui le fait revenir dans « à planifier ».
+const INSTALLATION_STATUTS_ = ['PLANIFIEE','EN_COURS','FAITE','REPORTEE','ANNULEE'];
+
+function _ensSheet_()  { return ensureSheet(getSS(), SHEET_ENSEIGNES, ENSEIGNE_HEADERS); }
+function _instSheet_() { return ensureSheet(getSS(), SHEET_INSTALLATIONS, INSTALLATION_HEADERS); }
+
+// Ajoute les colonnes manquantes sur une feuille créée par une version antérieure
+// (même garde-fou que les Matières : une feuille existante n'est jamais recréée).
+function _ensureEnseigneHeaders_(sh, headers) {
+  if (sh.getLastColumn() < headers.length) {
+    sh.getRange(1, 1, 1, headers.length).setValues([headers])
+      .setBackground('#1a4a3a').setFontColor('#ffffff').setFontWeight('bold');
+  }
+}
+
+function _ensNum_(v) { const n = Number(v); return isNaN(n) ? 0 : n; }
+function _ensTxt_(v) { return String(v === null || v === undefined ? '' : v).trim(); }
+
+// Une valeur de liste fermée, ou le repli. Refuser plutôt que deviner : un statut
+// inventé par un client trop vieux ne doit pas s'écrire dans la feuille.
+function _ensEnum_(v, liste, repli) {
+  const s = _ensTxt_(v).toUpperCase();
+  return liste.indexOf(s) >= 0 ? s : repli;
+}
+
+// L'équipe est une liste de noms d'utilisateurs, stockée en JSON. Bornée à 12 :
+// au-delà ce n'est plus une équipe de pose, et la cellule doit rester lisible.
+function _ensEquipe_(v) {
+  let arr = v;
+  if (typeof v === 'string') { try { arr = JSON.parse(v); } catch(e) { arr = []; } }
+  if (!Array.isArray(arr)) arr = [];
+  const vus = {}, out = [];
+  for (let i = 0; i < arr.length && out.length < 12; i++) {
+    const u = _ensTxt_(arr[i]);
+    if (u && !vus[u]) { vus[u] = true; out.push(u); }
+  }
+  return out;
+}
+
+function _ensJsonArr_(v) {
+  let arr = v;
+  if (typeof v === 'string') { try { arr = JSON.parse(v); } catch(e) { arr = []; } }
+  return Array.isArray(arr) ? arr : [];
+}
+
+// Date d'intervention : `yyyy-MM-dd`, écrite en TEXTE (cf. la colonne Echeance
+// des tâches). Sheets reconvertirait « 2026-12-29 » en Date, et le fuseau du
+// script la rendrait décalée d'un jour à la relecture.
+function _ensDate_(v) {
+  if (v === null || v === undefined) return '';
+  if (Object.prototype.toString.call(v) === '[object Date]') {
+    return isNaN(v.getTime()) ? ''
+      : Utilities.formatDate(v, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  }
+  const s = String(v).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return '';
+  const d = new Date(s + 'T00:00:00');
+  return isNaN(d.getTime()) ? '' : s;
+}
+
+// Heure de rendez-vous : `HH:mm`. Une cellule mise au format heure par Sheets
+// revient en Date — on la reformate plutôt que de la jeter.
+function _ensHeure_(v) {
+  if (v === null || v === undefined) return '';
+  if (Object.prototype.toString.call(v) === '[object Date]') {
+    return isNaN(v.getTime()) ? ''
+      : Utilities.formatDate(v, Session.getScriptTimeZone(), 'HH:mm');
+  }
+  const s = String(v).trim();
+  const m = s.match(/^(\d{1,2})[:h](\d{2})$/);
+  if (!m) return '';
+  const h = Number(m[1]), mn = Number(m[2]);
+  if (h > 23 || mn > 59) return '';
+  return (h < 10 ? '0' + h : String(h)) + ':' + m[2];
+}
+
+function _ensRowToObj_(r) {
+  return {
+    id:          String(r[0]),
+    timestamp:   String(r[1]  || ''),
+    commandeId:  String(r[2]  || ''),
+    client:      String(r[3]  || ''),
+    contact:     String(r[4]  || ''),
+    site:        String(r[5]  || ''),
+    adresse:     String(r[6]  || ''),
+    reperes:     String(r[7]  || ''),
+    type:        String(r[8]  || ''),
+    dimensions:  String(r[9]  || ''),
+    fixation:    String(r[10] || ''),
+    electricite: String(r[11] || ''),
+    statut:      String(r[12] || 'A_METRER'),
+    notes:       String(r[13] || ''),
+    creePar:     String(r[14] || ''),
+    dateMAJ:     String(r[15] || ''),
+    majPar:      String(r[16] || '')
+  };
+}
+
+function _instRowToObj_(r) {
+  return {
+    id:          String(r[0]),
+    enseigneId:  String(r[1]  || ''),
+    type:        String(r[2]  || 'POSE'),
+    date:        _ensDate_(r[3]),
+    heure:       _ensHeure_(r[4]),
+    dureeH:      _ensNum_(r[5]),
+    equipe:      _ensEquipe_(r[6]),
+    chefPose:    String(r[7]  || ''),
+    vehicule:    String(r[8]  || ''),
+    lieu:        String(r[9]  || ''),
+    statut:      String(r[10] || 'PLANIFIEE'),
+    notes:       String(r[11] || ''),
+    compteRendu: String(r[12] || ''),
+    photos:      _ensJsonArr_(r[13]),
+    creePar:     String(r[14] || ''),
+    creeLe:      String(r[15] || ''),
+    majPar:      String(r[16] || ''),
+    majLe:       String(r[17] || '')
+  };
+}
+
+// UNE lecture pour les deux feuilles : la page Installations a besoin des deux
+// en même temps (une case du calendrier nomme le client, qui vit sur le
+// chantier). Deux actions séparées auraient doublé les allers-retours pour un
+// écran qui ne sait rien afficher avec la moitié des données.
+function handleGetEnseignes(data) {
+  const shE = _ensSheet_();  _ensureEnseigneHeaders_(shE, ENSEIGNE_HEADERS);
+  const shI = _instSheet_(); _ensureEnseigneHeaders_(shI, INSTALLATION_HEADERS);
+  const rowsE = shE.getDataRange().getValues().slice(1);
+  const rowsI = shI.getDataRange().getValues().slice(1);
+  return {
+    ok: true,
+    enseignes:     rowsE.filter(function(r) { return r[0]; }).map(_ensRowToObj_),
+    installations: rowsI.filter(function(r) { return r[0]; }).map(_instRowToObj_)
+  };
+}
+
+// Crée ou met à jour un chantier. Upsert par ID, donc rejouable sans doublon
+// (l'action est classée en écriture vérifiée côté app.js).
+function handleSaveEnseigne(data) {
+  const e = data && data.enseigne;
+  if (!e || !e.id) return { ok:false, error:'enseigne.id requis' };
+  if (!_ensTxt_(e.client)) return { ok:false, error:'Client requis' };
+  if (!_ensTxt_(e.site) && !_ensTxt_(e.adresse)) {
+    return { ok:false, error:'Site ou adresse requis — une pose sans lieu ne se planifie pas' };
+  }
+  const sh = _ensSheet_();
+  _ensureEnseigneHeaders_(sh, ENSEIGNE_HEADERS);
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(8000);
+    const rows   = sh.getDataRange().getValues();
+    const now    = new Date();
+    const nowStr = Utilities.formatDate(now, Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm');
+    const qui    = _ensTxt_(e.majPar) || _ensTxt_(e.creePar);
+    const champs = [
+      _ensTxt_(e.commandeId), _ensTxt_(e.client), _ensTxt_(e.contact),
+      _ensTxt_(e.site), _ensTxt_(e.adresse), _ensTxt_(e.reperes),
+      _ensTxt_(e.type), _ensTxt_(e.dimensions), _ensTxt_(e.fixation),
+      _ensTxt_(e.electricite), _ensEnum_(e.statut, ENSEIGNE_STATUTS_, 'A_METRER'),
+      _ensTxt_(e.notes)
+    ];
+
+    for (let i = 1; i < rows.length; i++) {
+      if (String(rows[i][0]) === String(e.id)) {
+        // Timestamp et CreePar sont ceux de la feuille : une mise à jour ne
+        // réécrit pas l'histoire de la création.
+        const row = [String(e.id), String(rows[i][1] || '')].concat(champs)
+          .concat([String(rows[i][14] || ''), nowStr, qui]);
+        sh.getRange(i + 1, 1, 1, row.length).setValues([row]);
+        _logAction_('ENSEIGNE_MAJ', qui, e.id + ' · ' + _ensTxt_(e.client) + ' · ' + champs[10]);
+        return { ok:true, updated:true };
+      }
+    }
+
+    const row = [String(e.id), now.toISOString()].concat(champs)
+      .concat([_ensTxt_(e.creePar), nowStr, qui]);
+    sh.appendRow(row);
+    _logAction_('ENSEIGNE_CREATION', qui, e.id + ' · ' + _ensTxt_(e.client)
+      + ' · ' + (_ensTxt_(e.site) || _ensTxt_(e.adresse)));
+    return { ok:true, created:true };
+  } finally { try { lock.releaseLock(); } catch(err) {} }
+}
+
+// Crée ou met à jour une intervention. La DATE est obligatoire : une
+// installation sans date n'est pas une installation, c'est un chantier en
+// attente — et celui-là se lit déjà sur la ligne du chantier.
+function handleSaveInstallation(data) {
+  const it = data && data.installation;
+  if (!it || !it.id) return { ok:false, error:'installation.id requis' };
+  if (!_ensTxt_(it.enseigneId)) return { ok:false, error:'enseigneId requis' };
+  const brutDate = _ensTxt_(it.date);
+  const date = _ensDate_(brutDate);
+  if (!date) return { ok:false, error:'Date invalide (attendu yyyy-MM-dd) : ' + brutDate };
+  const brutHeure = _ensTxt_(it.heure);
+  const heure = _ensHeure_(brutHeure);
+  if (brutHeure && !heure) return { ok:false, error:'Heure invalide (attendu HH:mm) : ' + brutHeure };
+
+  const shE = _ensSheet_();
+  const rowsE = shE.getDataRange().getValues();
+  let chantier = null;
+  for (let i = 1; i < rowsE.length; i++) {
+    if (String(rowsE[i][0]) === String(it.enseigneId)) { chantier = _ensRowToObj_(rowsE[i]); break; }
+  }
+  if (!chantier) return { ok:false, error:'Chantier introuvable : ' + it.enseigneId };
+
+  const sh = _instSheet_();
+  _ensureEnseigneHeaders_(sh, INSTALLATION_HEADERS);
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(8000);
+    const rows   = sh.getDataRange().getValues();
+    const now    = new Date();
+    const nowStr = Utilities.formatDate(now, Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm');
+    const qui    = _ensTxt_(it.majPar) || _ensTxt_(it.creePar);
+    const equipe = _ensEquipe_(it.equipe);
+    // Le chef de pose doit être DANS l'équipe : sinon personne n'est sur place
+    // pour répondre, et la case du calendrier mentirait.
+    let chef = _ensTxt_(it.chefPose);
+    if (chef && equipe.indexOf(chef) < 0) equipe.unshift(chef);
+    if (!chef && equipe.length) chef = equipe[0];
+
+    const champs = [
+      String(it.enseigneId), _ensEnum_(it.type, INSTALLATION_TYPES_, 'POSE'),
+      date, heure, _ensNum_(it.dureeH), JSON.stringify(equipe.slice(0, 12)), chef,
+      _ensTxt_(it.vehicule), _ensTxt_(it.lieu),
+      _ensEnum_(it.statut, INSTALLATION_STATUTS_, 'PLANIFIEE'),
+      _ensTxt_(it.notes), _ensTxt_(it.compteRendu),
+      JSON.stringify(_ensJsonArr_(it.photos))
+    ];
+
+    for (let i = 1; i < rows.length; i++) {
+      if (String(rows[i][0]) === String(it.id)) {
+        const row = [String(it.id)].concat(champs)
+          .concat([String(rows[i][14] || ''), String(rows[i][15] || ''), qui, nowStr]);
+        sh.getRange(i + 1, 1, 1, row.length).setValues([row]);
+        // La date reste du TEXTE : sans ce format, Sheets la reprend en Date et
+        // la relecture la décale d'un jour (même piège que l'échéance de tâche).
+        sh.getRange(i + 1, 4).setNumberFormat('@').setValue(date);
+        _logAction_('INSTALLATION_MAJ', qui, it.id + ' · ' + chantier.client
+          + ' · ' + champs[1] + ' le ' + date);
+        return { ok:true, updated:true };
+      }
+    }
+
+    const row = [String(it.id)].concat(champs)
+      .concat([_ensTxt_(it.creePar), now.toISOString(), qui, nowStr]);
+    sh.appendRow(row);
+    sh.getRange(sh.getLastRow(), 4).setNumberFormat('@').setValue(date);
+    _logAction_('INSTALLATION_CREATION', qui, it.id + ' · ' + chantier.client
+      + ' · ' + champs[1] + ' le ' + date + ' · équipe ' + (equipe.join(', ') || '—'));
+    return { ok:true, created:true };
+  } finally { try { lock.releaseLock(); } catch(err) {} }
+}
+
+// Changer le statut d'une intervention sans rouvrir toute la fiche : c'est le
+// geste du retour de chantier (« c'est fait », « on n'a pas pu »). N'écrit que
+// Statut, CompteRendu et la signature — ni la date, ni l'équipe ne bougent, pour
+// qu'un retour tardif ne réécrive pas ce qui avait été planifié.
+function handleSetInstallationStatut(data) {
+  const id = data && data.id;
+  if (!id) return { ok:false, error:'id requis' };
+  const statut = _ensEnum_(data.statut, INSTALLATION_STATUTS_, '');
+  if (!statut) return { ok:false, error:'Statut inconnu : ' + _ensTxt_(data.statut) };
+  const sh = _instSheet_();
+  _ensureEnseigneHeaders_(sh, INSTALLATION_HEADERS);
+  const rows = sh.getDataRange().getValues();
+  const nowStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm');
+  const qui = _ensTxt_(data.majPar);
+  for (let i = 1; i < rows.length; i++) {
+    if (String(rows[i][0]) === String(id)) {
+      sh.getRange(i + 1, 11).setValue(statut);
+      if (data.compteRendu !== undefined && data.compteRendu !== null) {
+        sh.getRange(i + 1, 13).setValue(_ensTxt_(data.compteRendu));
+      }
+      sh.getRange(i + 1, 17, 1, 2).setValues([[qui, nowStr]]);
+      _logAction_('INSTALLATION_STATUT', qui, id + ' → ' + statut);
+      return { ok:true, statut:statut };
+    }
+  }
+  return { ok:false, error:'Installation introuvable : ' + id };
+}
+
+// Supprime une intervention. Le CHANTIER n'est jamais supprimé par ce module :
+// il se clôt par son statut (POSEE) ou s'abandonne (ANNULEE) — effacer la ligne
+// ferait disparaître l'historique des poses d'un client.
+function handleDeleteInstallation(data) {
+  const id = data && data.id;
+  if (!id) return { ok:false, error:'id requis' };
+  const sh = _instSheet_();
+  const rows = sh.getDataRange().getValues();
+  for (let i = 1; i < rows.length; i++) {
+    if (String(rows[i][0]) === String(id)) {
+      sh.deleteRow(i + 1);
+      _logAction_('INSTALLATION_SUPPRESSION', _ensTxt_(data.majPar),
+        id + ' · ' + String(rows[i][2] || '') + ' du ' + _ensDate_(rows[i][3]));
+      return { ok:true, deleted:true };
+    }
+  }
+  return { ok:false, error:'Installation introuvable : ' + id };
 }

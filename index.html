@@ -1518,6 +1518,19 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
           </button>
         </div>
 
+        <!-- ===== ENSEIGNES & POSE ===== -->
+        <div class="sidebar-group" data-group="enseignes">
+          <button type="button" class="sidebar-group-title" onclick="toggleSidebarGroup(this)" aria-expanded="true"><span>Enseignes &amp; pose</span><svg class="sidebar-group-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
+          <button class="nav-btn sidebar-btn" data-roles="admin,commerciale,chef_atelier,gestionnaire,caissier" onclick="showPage('enseignes',this)" aria-label="Chantiers d'enseignes">
+            <span class="sidebar-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="10" rx="2"/><line x1="12" y1="14" x2="12" y2="21"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="7" y1="9" x2="13" y2="9"/></svg></span>
+            <span class="sidebar-label">Enseignes</span>
+          </button>
+          <button class="nav-btn sidebar-btn" data-roles="admin,commerciale,chef_atelier,gestionnaire,livreur" onclick="showPage('installations',this)" aria-label="Planning des installations">
+            <span class="sidebar-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="M8 14l2.5 2.5L16 13"/></svg></span>
+            <span class="sidebar-label">Installations <span id="navInsBadge" style="display:none;background:#e8834a;color:#fff;border-radius:20px;padding:1px 7px;font-size:11px;font-weight:700;margin-left:2px" aria-live="polite">0</span></span>
+          </button>
+        </div>
+
         <!-- ===== STOCK & ACHATS ===== -->
         <div class="sidebar-group" data-group="stock-achats">
           <button type="button" class="sidebar-group-title" onclick="toggleSidebarGroup(this)" aria-expanded="true"><span>Stock &amp; Achats</span><svg class="sidebar-group-caret" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
@@ -2926,6 +2939,28 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
       <div id="smTopActions" style="display:flex;gap:8px;flex-wrap:wrap"></div>
     </div>
     <div id="smContainer"></div>
+  </div>
+
+  <div class="page" id="page-enseignes" data-roles="admin,commerciale,chef_atelier,gestionnaire,caissier">
+    <div class="page-topbar">
+      <div>
+        <h1 class="page-title">Enseignes</h1>
+        <p class="page-subtitle">Les chantiers : o&ugrave; va l'enseigne, de quoi elle est faite, et o&ugrave; elle en est</p>
+      </div>
+      <div id="ensTopActions" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+    </div>
+    <div id="ensContainer"></div>
+  </div>
+
+  <div class="page" id="page-installations" data-roles="admin,commerciale,chef_atelier,gestionnaire,livreur">
+    <div class="page-topbar">
+      <div>
+        <h1 class="page-title">Installations</h1>
+        <p class="page-subtitle">Qui pose, quel jour, &agrave; quelle adresse &mdash; et ce qui attend encore d'&ecirc;tre plac&eacute;</p>
+      </div>
+      <div id="insTopActions" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+    </div>
+    <div id="insContainer"></div>
   </div>
 
   <div class="page" id="page-travaux-jour" data-roles="admin,chef_atelier,commerciale">
@@ -4433,7 +4468,7 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
 
 <div id="toast-container"></div>
 
-<script src="./app.js?v=20261223-fiche-ouvrier"></script>
+<script src="./app.js?v=20261228-enseignes-installations"></script>
 
 <!-- Apps Script code: voir Code.gs -->
 
@@ -4597,6 +4632,16 @@ body.pcok-drawer-open .pcok-drawer-overlay { opacity:1; pointer-events:auto; }
   <!-- MODAL SUIVI MANUEL — corps rempli par smOuvrir() -->
   <div class="modal-overlay" id="smModal">
     <div class="modal" id="smModalBody"></div>
+  </div>
+
+  <!-- MODAL FICHE CHANTIER D'ENSEIGNE -->
+  <div class="modal-overlay" id="ensModal">
+    <div class="modal" id="ensModalBody"></div>
+  </div>
+
+  <!-- MODAL PLANIFICATION D'UNE INSTALLATION -->
+  <div class="modal-overlay" id="insModal">
+    <div class="modal" id="insModalBody"></div>
   </div>
 
   <!-- MODAL RÉAFFECTATION D'OPÉRATEUR -->

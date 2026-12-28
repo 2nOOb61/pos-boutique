@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '275 · 2026-12-23';
+const APP_VERSION = '276 · 2026-12-28';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -317,6 +317,8 @@ const PAGE_LABELS = {
   production:      'Production / Tâches',
   suivi:           'Suivi commande',
   'suivi-manuel':  'Suivi manuel (fiche atelier)',
+  enseignes:       'Enseignes (chantiers)',
+  installations:   'Installations (planning de pose)',
   tableau:         'Tableau des tâches (Kanban)',
   messagerie:      'Messagerie',
   config:          'Configuration (admin)',
@@ -367,6 +369,15 @@ const PAGE_ACCESS = {
   // elle dit l'échéance — même cercle que « Travaux du jour » et le calendrier,
   // jamais les rôles d'atelier (cf. _voitDelais, le cloisonnement des délais).
   'suivi-manuel': ['admin','chef_atelier','commerciale','gestionnaire'],
+  // Enseignes : le registre des chantiers. Il nomme le client, son site et son
+  // contact — le cercle de ceux qui traitent avec le client, plus le chef
+  // d'atelier qui fabrique la pièce et connaît ses dimensions.
+  enseignes:      ['admin','commerciale','chef_atelier','gestionnaire','caissier'],
+  // Installations : le planning de pose. Il porte des DATES, mais ce sont des
+  // RENDEZ-VOUS (comme la date de BAT), pas l'horizon d'un délai de production —
+  // le poseur doit savoir quel jour il part et où. Le livreur y entre donc, comme
+  // sur Livraisons ; l'écriture reste gated plus bas (_insPeutPlanifier).
+  installations:  ['admin','commerciale','chef_atelier','gestionnaire','livreur'],
 };
 // Pages réservées au SUPER ADMIN uniquement (les autres admins ne les voient pas).
 const SUPERADMIN_ONLY_PAGES = ['users', 'journal'];
@@ -894,6 +905,17 @@ function showPage(id, btn, bnavBtn) {
         loadTachesIndexFromScript().catch(()=>{}),
         loadCommandesFromScript(), loadReservationsFromScript(), loadLivEtatsFromScript()])
       .then(() => { _ensureDossierLinks(); renderSuiviManuel(); }).catch(()=>{}); }
+  // Enseignes : les chantiers. Les COMMANDES sont lues avec eux — une carte de
+  // chantier affiche la réf. et le montant de sa commande, et le sélecteur du
+  // modal cherche dedans ; sans elles le rattachement serait aveugle.
+  if (id==='enseignes'){ renderEnseignes();
+    if (APPS_SCRIPT_URL) Promise.all([_ensLoadFromScript(), loadCommandesFromScript()])
+      .then(() => renderEnseignes()).catch(()=>{}); }
+  // Installations : le calendrier. Même lecture — l'encart de contexte du modal
+  // rappelle le reste dû de la commande avant que l'équipe parte poser.
+  if (id==='installations'){ renderInstallations();
+    if (APPS_SCRIPT_URL) Promise.all([_ensLoadFromScript(), loadCommandesFromScript()])
+      .then(() => renderInstallations()).catch(()=>{}); }
   if (id==='messagerie')   { loadMessagerie(); _autoRefreshMessagerie(); }
   if (id==='patron')       { renderControlFinance(); renderPatronEncaissements(); renderPatronDashboard(); _autoRefreshPatron(); loadEncaissementsFromScript().then(renderPatronEncaissements).catch(()=>{}); }
   if (id==='journal')      { loadJournal(); }
@@ -5467,7 +5489,7 @@ async function apiCall(payload) {
   if (!APPS_SCRIPT_URL) return null;
 
   // ── LECTURES & LOGIN : requête GET avec params individuels ─
-  const getActions = ['getProducts', 'getSales', 'ping', 'initSheets', 'login', 'getUsers', 'getReservations', 'getCommandes', 'getCommandesIndex', 'getEncaissements', 'getDepenses', 'getCoursesLibres', 'getLivraisonsEtats', 'getLivraisonsJournal', 'getBats', 'getFinition', 'getArretsCaisse', 'getJournal', 'getDossiers', 'getDossiersIndex', 'getTaches', 'getDashboard', 'getControlPatron', 'getComments', 'getNotifs', 'getModifs', 'getShopConfig', 'getRythme', 'getDriveFolderUrl', 'getSharedFiles', 'getMachineSessions', 'getMatieres', 'getMouvementsMatieres', 'getSuiviManuel', 'getTachesIndex'];
+  const getActions = ['getProducts', 'getSales', 'ping', 'initSheets', 'login', 'getUsers', 'getReservations', 'getCommandes', 'getCommandesIndex', 'getEncaissements', 'getDepenses', 'getCoursesLibres', 'getLivraisonsEtats', 'getLivraisonsJournal', 'getBats', 'getFinition', 'getArretsCaisse', 'getJournal', 'getDossiers', 'getDossiersIndex', 'getTaches', 'getDashboard', 'getControlPatron', 'getComments', 'getNotifs', 'getModifs', 'getShopConfig', 'getRythme', 'getDriveFolderUrl', 'getSharedFiles', 'getMachineSessions', 'getMatieres', 'getMouvementsMatieres', 'getSuiviManuel', 'getTachesIndex', 'getEnseignes'];
   if (getActions.includes(payload.action)) {
     const buildUrl = () => {
       let url = APPS_SCRIPT_URL + '?action=' + payload.action;
@@ -5556,10 +5578,14 @@ async function apiCall(payload) {
   // par uid, col 31 ; updateCommande par uid, et c'est un écrasement de champs par
   // id), donc les rejouer n'écrit jamais deux fois.
   // saveSuiviManuel : upsert par ID (`SM_<dossierId>`), donc rejouable sans doublon.
+  // saveEnseigne / saveInstallation : upsert par ID (`ENS_…` / `INST_…`) sous
+  // LockService, donc rejouables sans doublon. Une pose annoncée « planifiée »
+  // par l'écran mais jamais arrivée dans la feuille enverrait une équipe nulle
+  // part, ou personne sur un chantier promis au client.
   // Sans ce classement, une réponse illisible rendait `{ok:true}` et la page
   // annonçait « Fiche enregistrée » pour une saisie qui n'était jamais arrivée —
   // exactement ce qui faisait disparaître les retours de la PAO.
-  const strictWrites = ['addBat', 'saveNotif', 'addCommande', 'updateCommande', 'saveSuiviManuel'];
+  const strictWrites = ['addBat', 'saveNotif', 'addCommande', 'updateCommande', 'saveSuiviManuel', 'saveEnseigne', 'saveInstallation'];
   const strict = strictWrites.includes(payload.action);
   // Le jeton voyage avec chaque ecriture.
   const sent = _authToken() ? { ...payload, tk: _authToken() } : payload;
@@ -36929,6 +36955,1485 @@ function _smInjectStyle(){
     .sm-search{flex:1;min-width:0}
     #smModal .modal{width:95vw}
     .sm-grid{grid-template-columns:1fr}
+  }`;
+  document.head.appendChild(st);
+}
+
+
+/* ════════════════════════════════════════════════════════════════════════════
+   ENSEIGNES & INSTALLATIONS — le chantier, après l'atelier
+   ════════════════════════════════════════════════════════════════════════════
+   Le POS savait fabriquer et livrer ; il ne savait pas POSER. Une enseigne
+   quitte l'atelier emballée, et il reste le vrai travail : monter sur la façade
+   du client, avec une équipe, une échelle et un véhicule. Ce rendez-vous-là
+   vivait sur un carnet.
+
+   Deux écrans, deux questions :
+     · Enseignes     → « où va cette enseigne, et où en est-elle ? »
+                       Le registre des chantiers. Un chantier est rattaché à une
+                       COMMANDE (client, articles, montants restent chez elle —
+                       on ne recopie rien), ou libre quand il n'y en a pas :
+                       un SAV sur une enseigne posée il y a deux ans.
+     · Installations → « qui part où, quel jour ? »
+                       Le calendrier des interventions : métrage, pose, SAV,
+                       dépose. Avec, au-dessus, ce qui attend encore une date
+                       et, en dessous, les visites passées dont personne n'a dit
+                       si elles avaient eu lieu.
+
+   ⚠️ Ce module n'avance AUCUN dossier de production, ne pointe aucune étape et
+   n'encaisse rien. Poser une enseigne n'est pas finir une tâche, et « posée »
+   ne veut pas dire « payée » (cf. la règle « Livré ne vaut pas encaissé ») :
+   le reste dû reste l'affaire de la commande.
+   ════════════════════════════════════════════════════════════════════════════ */
+
+let enseignes     = [];     // chantiers (feuille Enseignes)
+let installations = [];     // interventions (feuille Installations)
+let _ensLoaded    = false;  // la lecture a-t-elle abouti au moins une fois ?
+
+// Page Enseignes
+let _ensStatut   = '';      // '' = tous | A_METRER | EN_PRODUCTION | PRETE | POSEE | SAV | ANNULEE
+let _ensSearch   = '';
+let _ensEditId   = null;    // chantier ouvert dans le modal ('' = création)
+let _ensCmdPick  = '';      // recherche de commande dans le modal
+
+// Page Installations
+let _insMois     = '';      // 'AAAA-MM' affiché par le calendrier (vide = mois courant)
+// '' = pas encore tranché. Le premier rendu choisit selon la largeur (voir
+// renderInstallations) : sur un téléphone, sept colonnes donnent des cases de
+// 54 px où plus rien ne se lit — la liste est le bon défaut. Dès que
+// l'utilisateur clique Mois ou Liste, c'est SON choix qui tient.
+let _insVue      = '';      // '' (auto au 1er rendu) | mois | liste
+let _insType     = '';      // '' = tous | METRAGE | POSE | SAV | DEPOSE
+let _insEquipeF  = '';      // filtre sur un poseur (username)
+let _insEditId   = null;    // intervention ouverte dans le modal
+let _insEditEns  = '';      // chantier de l'intervention en cours d'édition
+
+// ── Tables de référence (miroirs des listes fermées de Code.gs) ─────────────
+// Toute valeur ajoutée ici doit l'être AUSSI dans ENSEIGNE_STATUTS_ /
+// INSTALLATION_TYPES_ / INSTALLATION_STATUTS_ côté Code.gs : le serveur refuse
+// ce qu'il ne connaît pas et retombe sur le repli, sans rien dire.
+const _ENS_STATUTS = [
+  { code:'A_METRER',      label:'À métrer',      c:'#7c3aed', bg:'#ede9fe',
+    hint:'Il faut aller prendre les mesures sur place avant de lancer la fabrication' },
+  { code:'EN_PRODUCTION', label:'En production',  c:'#2563eb', bg:'#dbeafe',
+    hint:'L\u2019atelier fabrique' },
+  { code:'PRETE',         label:'Prête à poser',  c:'#c2410c', bg:'#ffedd5',
+    hint:'Sortie d\u2019atelier, elle attend une date de pose' },
+  { code:'POSEE',         label:'Posée',          c:'#16a34a', bg:'#dcfce7',
+    hint:'Installée chez le client' },
+  { code:'SAV',           label:'SAV / reprise',  c:'#b91c1c', bg:'#fee2e2',
+    hint:'Elle est posée mais il faut y retourner' },
+  { code:'ANNULEE',       label:'Annulée',        c:'#78716c', bg:'#f5f5f4',
+    hint:'Chantier abandonné' },
+];
+function _ensStatutConf(code){
+  return _ENS_STATUTS.find(s => s.code === code) || _ENS_STATUTS[0];
+}
+
+// Les types d'enseigne de la maison. Repris de la famille « Enseignes & caissons »
+// du catalogue : ce sont les mots que les commerciaux écrivent déjà.
+const _ENS_TYPES = ['Enseigne lumineuse','Caisson lumineux','Lettres découpées',
+  'Totem','Panneau / plaque','Habillage de façade','Claustra','Comptoir',
+  'Bâche / banderole','Autre'];
+
+// Comment ça tient. Ça décide le matériel que l'équipe embarque — c'est la
+// première question du poseur quand on lui donne un chantier.
+const _ENS_FIXATIONS = ['Mur / façade','Potence','Pylône / mât','Toiture',
+  'Vitrine (intérieur)','Au sol / lesté','Suspendu','À définir'];
+
+// L'électricité : qui tire la ligne. Un caisson lumineux posé sans alimentation
+// revient en SAV le lendemain.
+const _ENS_ELEC = ['Sans électricité','Alimentation existante',
+  'À tirer par le client','À tirer par nous'];
+
+const _INS_TYPES = [
+  { code:'METRAGE', label:'Métrage',  c:'#7c3aed', bg:'#ede9fe', verbe:'Aller mesurer' },
+  { code:'POSE',    label:'Pose',     c:'#1a4a3a', bg:'#e8f4f0', verbe:'Poser' },
+  { code:'SAV',     label:'SAV',      c:'#b91c1c', bg:'#fee2e2', verbe:'Reprendre' },
+  { code:'DEPOSE',  label:'Dépose',   c:'#78716c', bg:'#f5f5f4', verbe:'Déposer' },
+];
+function _insTypeConf(code){
+  return _INS_TYPES.find(t => t.code === code) || _INS_TYPES[1];
+}
+
+const _INS_STATUTS = [
+  { code:'PLANIFIEE', label:'Planifiée', c:'#2563eb', bg:'#dbeafe' },
+  { code:'EN_COURS',  label:'En cours',  c:'#c2410c', bg:'#ffedd5' },
+  { code:'FAITE',     label:'Faite',     c:'#16a34a', bg:'#dcfce7' },
+  { code:'REPORTEE',  label:'Reportée',  c:'#d97706', bg:'#fef3c7' },
+  { code:'ANNULEE',   label:'Annulée',   c:'#78716c', bg:'#f5f5f4' },
+];
+function _insStatutConf(code){
+  return _INS_STATUTS.find(s => s.code === code) || _INS_STATUTS[0];
+}
+
+function _ensEsc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function _ensToday(){
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+}
+function _ensMoi(){ return (currentUser && (currentUser.label || currentUser.username)) || ''; }
+function _ensUid(p){ return p + Date.now().toString(36).toUpperCase() + Math.random().toString(36).slice(2,6).toUpperCase(); }
+
+// Qui écrit : ceux qui ont la page. Le livreur VOIT le planning (il doit savoir
+// quel jour il part) mais ne le FAIT pas — une tournée de pose se décide chez
+// le responsable, pas dans le camion.
+function _ensPeutEcrire(){
+  try { return _effectivePages(currentUser).includes('enseignes'); } catch(e){ return false; }
+}
+function _insPeutPlanifier(){
+  const r = currentUser && currentUser.role;
+  return !!r && ['admin','chef_atelier','commerciale','gestionnaire'].includes(r);
+}
+
+// ── Lecture ────────────────────────────────────────────────────────────────
+async function _ensLoadFromScript(){
+  if (!APPS_SCRIPT_URL) return;
+  try {
+    const r = await apiCall({ action:'getEnseignes' });
+    if (r && r.ok){
+      enseignes     = Array.isArray(r.enseignes) ? r.enseignes : [];
+      installations = Array.isArray(r.installations) ? r.installations : [];
+      _ensLoaded = true;
+      // La pastille de navigation doit parler même si l'utilisateur ne va pas
+      // sur la page : c'est elle qui dit « quelqu'un part aujourd'hui ».
+      try { _insMajBadge(); } catch(e){}
+    }
+  } catch(e){}
+}
+
+// ── Vues dérivées ──────────────────────────────────────────────────────────
+function _ensById(id){
+  return (Array.isArray(enseignes) ? enseignes : []).find(e => String(e.id) === String(id)) || null;
+}
+
+// Les interventions d'un chantier, de la plus ancienne à la plus récente, les
+// annulées écartées : une visite annulée n'a jamais eu lieu, elle ne doit ni
+// compter comme « déjà planifié » ni apparaître dans le calendrier.
+function _insDuChantier(enseigneId, avecAnnulees){
+  return (Array.isArray(installations) ? installations : [])
+    .filter(i => String(i.enseigneId) === String(enseigneId)
+              && (avecAnnulees || i.statut !== 'ANNULEE'))
+    .sort((a, b) => String(a.date).localeCompare(String(b.date))
+                 || String(a.heure || '').localeCompare(String(b.heure || '')));
+}
+
+// La prochaine visite à venir (aujourd'hui compris), encore ouverte. C'est elle
+// qui répond à « ce chantier est-il pris en charge ? ».
+function _ensProchaine(enseigneId){
+  const auj = _ensToday();
+  return _insDuChantier(enseigneId).find(i =>
+    String(i.date) >= auj && (i.statut === 'PLANIFIEE' || i.statut === 'EN_COURS')) || null;
+}
+
+// À PLANIFIER : un chantier vivant, qui demande une visite, et qui n'en a
+// aucune devant lui. Les statuts POSEE / ANNULEE en sortent (plus rien à faire),
+// EN_PRODUCTION aussi — tant que l'atelier fabrique, poser une date de pose
+// serait un pari. Restent À métrer, Prête à poser et SAV : les trois états où
+// quelqu'un doit prendre la route.
+function _ensAPlanifier(){
+  return (Array.isArray(enseignes) ? enseignes : [])
+    .filter(e => ['A_METRER','PRETE','SAV'].includes(e.statut) && !_ensProchaine(e.id));
+}
+
+// RETOURS À SAISIR : la visite est passée, et sa ligne dit encore « planifiée ».
+// Personne n'a dit si l'équipe y était allée. Sans ce rappel, un chantier posé
+// reste « planifié » pour toujours et le compte des poses du mois est faux.
+function _insRetoursASaisir(){
+  const auj = _ensToday();
+  return (Array.isArray(installations) ? installations : [])
+    .filter(i => String(i.date) < auj && (i.statut === 'PLANIFIEE' || i.statut === 'EN_COURS'))
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+}
+
+// La commande d'origine, quand il y en a une.
+function _ensCommande(e){
+  if (!e || !e.commandeId) return null;
+  return (Array.isArray(commandes) ? commandes : [])
+    .find(c => String(c.id) === String(e.commandeId)) || null;
+}
+
+// Le lieu d'une intervention : celui qu'elle porte (un SAV peut être ailleurs),
+// sinon le site du chantier.
+function _insLieu(i, e){
+  const ch = e || _ensById(i.enseigneId);
+  return String(i.lieu || '').trim()
+      || [ch && ch.site, ch && ch.adresse].filter(Boolean).join(' · ')
+      || '';
+}
+
+// Le nom affichable d'un poseur (les équipes stockent des `username`).
+function _insNomPoseur(u){
+  const t = (Array.isArray(localUsers) ? localUsers : []).find(x => x.username === u);
+  return (t && (t.label || t.username)) || String(u || '');
+}
+
+/* ───────────────────────────────────────────────────────────────────────────
+   PAGE ENSEIGNES — le registre des chantiers
+   ─────────────────────────────────────────────────────────────────────────── */
+
+// Les chantiers après filtres, les plus récents d'abord. Un chantier annulé ne
+// remonte QUE si on demande explicitement ce statut : sinon les abandons
+// gonfleraient la liste et fausseraient le regard (même règle que les dossiers
+// annulés en Production).
+function _ensRows(){
+  const q = _ensSearch.trim().toLowerCase();
+  return (Array.isArray(enseignes) ? enseignes : [])
+    .filter(e => {
+      if (_ensStatut) return e.statut === _ensStatut;
+      return e.statut !== 'ANNULEE';
+    })
+    .filter(e => {
+      if (!q) return true;
+      const cmd = _ensCommande(e);
+      return [e.client, e.site, e.adresse, e.type, e.contact, e.dimensions,
+              e.reperes, cmd ? _cmdRef(cmd) : ''].join(' ').toLowerCase().includes(q);
+    })
+    .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+}
+
+function _ensKpis(){
+  const vivants = (Array.isArray(enseignes) ? enseignes : []).filter(e => e.statut !== 'ANNULEE');
+  const mois = _ensToday().slice(0, 7);
+  return {
+    actifs:     vivants.filter(e => e.statut !== 'POSEE').length,
+    aPlanifier: _ensAPlanifier().length,
+    planifies:  vivants.filter(e => !!_ensProchaine(e.id)).length,
+    poseesMois: (Array.isArray(installations) ? installations : [])
+      .filter(i => i.type === 'POSE' && i.statut === 'FAITE'
+                && String(i.date).slice(0, 7) === mois).length
+  };
+}
+
+function _ensKpiHtml(){
+  const k = _ensKpis();
+  const carte = (label, val, sous, accent) => `
+    <div class="ens-kpi"${accent ? ' style="border-color:' + accent + '"' : ''}>
+      <p class="ens-kpi-l">${label}</p>
+      <p class="ens-kpi-v"${accent ? ' style="color:' + accent + '"' : ''}>${val}</p>
+      <p class="ens-kpi-s">${sous}</p>
+    </div>`;
+  return `<div class="ens-kpis">
+    ${carte('Chantiers en cours', k.actifs, 'Tout ce qui n\u2019est pas encore posé')}
+    ${carte('À planifier', k.aPlanifier, 'Aucune date devant eux', k.aPlanifier ? '#e8834a' : '')}
+    ${carte('Planifiés', k.planifies, 'Une équipe part bientôt')}
+    ${carte('Posés ce mois', k.poseesMois, 'Poses marquées faites')}
+  </div>`;
+}
+
+function _ensFiltresHtml(){
+  const vivants = (Array.isArray(enseignes) ? enseignes : []);
+  const compte = c => vivants.filter(e => e.statut === c).length;
+  const pills = [`<button class="ens-pill${_ensStatut === '' ? ' ens-pill--on' : ''}"
+      onclick="ensSetStatut('')" title="Tous les chantiers, sauf les annulés">Tous</button>`]
+    .concat(_ENS_STATUTS.map(s => `
+      <button class="ens-pill${_ensStatut === s.code ? ' ens-pill--on' : ''}"
+        onclick="ensSetStatut('${s.code}')" title="${_ensEsc(s.hint)}"
+        ${_ensStatut === s.code ? 'style="background:' + s.bg + ';border-color:' + s.c + ';color:' + s.c + '"' : ''}>
+        ${_ensEsc(s.label)} <span class="ens-pill-n">${compte(s.code)}</span>
+      </button>`)).join('');
+  return `<div class="ens-bar">
+    <div class="ens-pills">${pills}</div>
+    <div class="ens-tools">
+      <input id="ensSearch" class="ens-search" type="search" value="${_ensEsc(_ensSearch)}"
+             oninput="ensSetSearch(this.value)" placeholder="Client, site, adresse, réf. commande…">
+    </div>
+  </div>`;
+}
+
+function _ensCarteHtml(e){
+  const st   = _ensStatutConf(e.statut);
+  const cmd  = _ensCommande(e);
+  const next = _ensProchaine(e.id);
+  const faites = _insDuChantier(e.id).filter(i => i.statut === 'FAITE');
+  const peut = _ensPeutEcrire();
+
+  const ligneRdv = next
+    ? `<div class="ens-rdv" style="background:${_insTypeConf(next.type).bg};color:${_insTypeConf(next.type).c}">
+         <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+         ${_ensEsc(_insTypeConf(next.type).label)} le <b>${_ensEsc(_dispDate(next.date) || next.date)}</b>${next.heure ? ' à ' + _ensEsc(next.heure) : ''}
+         ${next.equipe && next.equipe.length ? ' · ' + _ensEsc(next.equipe.map(_insNomPoseur).join(', ')) : ' · <i>équipe à désigner</i>'}
+       </div>`
+    : (['A_METRER','PRETE','SAV'].includes(e.statut)
+        ? `<div class="ens-rdv ens-rdv--none">
+             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+             Aucune date posée</div>`
+        : '');
+
+  return `<div class="ens-card">
+    <div class="ens-card-top">
+      <div class="ens-card-id">
+        <div class="ens-card-site">${_ensEsc(e.site || e.adresse || 'Site non précisé')}</div>
+        <div class="ens-card-cli">${_ensEsc(e.client)}${e.contact ? ' · ' + _ensEsc(e.contact) : ''}</div>
+      </div>
+      <span class="ens-badge" style="background:${st.bg};color:${st.c}">${_ensEsc(st.label)}</span>
+    </div>
+    <div class="ens-card-meta">
+      ${e.type ? `<span class="ens-tag">${_ensEsc(e.type)}</span>` : ''}
+      ${e.dimensions ? `<span class="ens-tag">${_ensEsc(e.dimensions)}</span>` : ''}
+      ${e.fixation ? `<span class="ens-tag">${_ensEsc(e.fixation)}</span>` : ''}
+      ${e.electricite ? `<span class="ens-tag">${_ensEsc(e.electricite)}</span>` : ''}
+      ${cmd ? `<span class="ens-tag ens-tag--cmd">${_ensEsc(_cmdRef(cmd))} · ${_ensEsc(fmt(cmd.total))}</span>` : '<span class="ens-tag ens-tag--libre">Sans commande</span>'}
+    </div>
+    ${e.adresse && e.site ? `<div class="ens-card-adr">${_ensEsc(e.adresse)}${e.reperes ? ' — ' + _ensEsc(e.reperes) : ''}</div>` : ''}
+    ${ligneRdv}
+    ${faites.length ? `<div class="ens-card-hist">${faites.length} intervention${faites.length > 1 ? 's' : ''} faite${faites.length > 1 ? 's' : ''} · dernière le ${_ensEsc(_dispDate(faites[faites.length-1].date) || '')}</div>` : ''}
+    <div class="ens-card-acts">
+      <button class="ens-b ens-b--ghost" onclick="ensOuvrir('${e.id}')">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        Fiche
+      </button>
+      ${peut && _insPeutPlanifier() && e.statut !== 'ANNULEE' ? `
+      <button class="ens-b ens-b--sec" onclick="insOuvrir('', '${e.id}')">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="12" y1="14" x2="12" y2="18"/><line x1="10" y1="16" x2="14" y2="16"/></svg>
+        Planifier
+      </button>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderEnseignes(){
+  _ensInjectStyle();
+  const host = document.getElementById('ensContainer');
+  if (!host) return;
+
+  const acts = document.getElementById('ensTopActions');
+  if (acts){
+    acts.innerHTML = `
+      ${_ensPeutEcrire() ? `<button class="ens-b ens-b--pri" onclick="ensOuvrir('')">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Nouveau chantier</button>` : ''}
+      <button class="ens-b ens-b--ghost" onclick="ensRefresh()" title="Relire la feuille Enseignes">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+        Actualiser</button>`;
+  }
+
+  const rows = _ensRows();
+  // Une liste vide ne dit pas la même chose selon la cause : rien n'est encore
+  // chargé, rien n'existe, ou le filtre ne laisse rien passer. Les confondre
+  // ferait croire à un registre vide alors que la lecture a échoué.
+  let corps;
+  if (!rows.length){
+    const cause = !_ensLoaded && APPS_SCRIPT_URL
+      ? { t:'Chargement des chantiers…', s:'La feuille Enseignes est en cours de lecture.' }
+      : (_ensStatut || _ensSearch)
+        ? { t:'Aucun chantier pour ce filtre', s:'Changez de statut ou videz la recherche.' }
+        : { t:'Aucun chantier d\u2019enseigne', s:'Créez-en un depuis une commande, ou librement pour un SAV.' };
+    corps = `<div class="ens-empty">
+      <div class="ens-empty-i">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="10" rx="2"/><line x1="12" y1="14" x2="12" y2="21"/><line x1="8" y1="21" x2="16" y2="21"/></svg>
+      </div>
+      <p class="ens-empty-t">${_ensEsc(cause.t)}</p>
+      <p class="ens-empty-s">${_ensEsc(cause.s)}</p>
+    </div>`;
+  } else {
+    corps = `<div class="ens-grid">${rows.map(_ensCarteHtml).join('')}</div>`;
+  }
+
+  host.innerHTML = _ensKpiHtml() + _ensFiltresHtml()
+    + `<div class="ens-count">${rows.length} chantier${rows.length > 1 ? 's' : ''} affiché${rows.length > 1 ? 's' : ''}</div>`
+    + corps;
+}
+
+function ensSetStatut(c){ _ensStatut = (_ensStatut === c && c !== '') ? '' : c; renderEnseignes(); }
+function ensSetSearch(v){
+  _ensSearch = v;
+  renderEnseignes();
+  const el = document.getElementById('ensSearch');
+  if (el){ el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+}
+async function ensRefresh(){
+  await Promise.all([_ensLoadFromScript(), loadCommandesFromScript().catch(()=>{})]);
+  renderEnseignes();
+  showToast('Chantiers actualisés');
+}
+
+// ── Fiche chantier ─────────────────────────────────────────────────────────
+// Les commandes proposées au rattachement : les non annulées, les plus récentes
+// d'abord. On ne filtre PAS sur la famille « Enseignes & caissons » du catalogue —
+// cette famille se devine par mots-clés sur le libellé de l'article, et un
+// « habillage de comptoir » saisi autrement en sortirait. Mieux vaut laisser
+// choisir que masquer la bonne commande.
+function _ensCmdChoix(){
+  const q = _ensCmdPick.trim().toLowerCase();
+  return (Array.isArray(commandes) ? commandes : [])
+    .filter(c => c.status !== 'cancelled')
+    .filter(c => {
+      if (!q) return false;   // sans recherche, on n'affiche rien : 1 100 commandes
+      return [c.clientName, c.clientContact, _cmdRef(c), c.adresseLivraison,
+              (c.items || []).map(i => i.name).join(' ')].join(' ').toLowerCase().includes(q);
+    })
+    .slice(0, 8);
+}
+
+function ensOuvrir(id){
+  if (!_ensPeutEcrire() && !id){ showToast('Vous n\u2019avez pas le droit de créer un chantier', 'error'); return; }
+  _ensEditId  = id || '';
+  _ensCmdPick = '';
+  _ensRenderModal();
+  openModal('ensModal');
+}
+
+function _ensRenderModal(){
+  const host = document.getElementById('ensModalBody');
+  if (!host) return;
+  const e = _ensEditId ? (_ensById(_ensEditId) || {}) : {};
+  const creation = !_ensEditId;
+  const cmd = _ensCommande(e);
+  const peut = _ensPeutEcrire();
+
+  const champ = (id, label, val, ph, type) => `
+    <div class="ens-f">
+      <label for="${id}">${label}</label>
+      <input id="${id}" type="${type || 'text'}" value="${_ensEsc(val || '')}" placeholder="${_ensEsc(ph || '')}" ${peut ? '' : 'disabled'}>
+    </div>`;
+  const liste = (id, label, val, options, vide) => `
+    <div class="ens-f">
+      <label for="${id}">${label}</label>
+      <select id="${id}" ${peut ? '' : 'disabled'}>
+        <option value="">${_ensEsc(vide || '—')}</option>
+        ${options.map(o => `<option value="${_ensEsc(o)}"${String(val||'') === o ? ' selected' : ''}>${_ensEsc(o)}</option>`).join('')}
+      </select>
+    </div>`;
+
+  // Rattachement : en création on cherche, en modification on rappelle le lien
+  // (le changer après coup n'apporterait rien et brouillerait l'historique).
+  const blocCmd = creation ? `
+    <div class="ens-grp">
+      <div class="ens-grp-t">Commande d'origine <span class="ens-grp-h">facultatif</span></div>
+      <input id="ensCmdSearch" class="ens-search" type="search" value="${_ensEsc(_ensCmdPick)}"
+             oninput="ensCmdSearch(this.value)" placeholder="Chercher une commande : client, réf., article…">
+      <div id="ensCmdList" class="ens-cmdlist">${_ensCmdListHtml()}</div>
+      <input type="hidden" id="ensCommandeId" value="${_ensEsc(e.commandeId || '')}">
+      <div id="ensCmdPicked" class="ens-cmdpick">${_ensCmdPickedHtml(e.commandeId)}</div>
+      <p class="ens-hint">Rattacher une commande évite de ressaisir le client et son adresse. Un SAV sur une vieille enseigne se crée sans commande.</p>
+    </div>` : `
+    <div class="ens-grp">
+      <div class="ens-grp-t">Commande d'origine</div>
+      <input type="hidden" id="ensCommandeId" value="${_ensEsc(e.commandeId || '')}">
+      <div class="ens-cmdpick">${cmd
+        ? `<b>${_ensEsc(_cmdRef(cmd))}</b> · ${_ensEsc(cmd.clientName)} · ${_ensEsc(fmt(cmd.total))}${cmd.restant ? ' · reste ' + _ensEsc(fmt(cmd.restant)) : ''}`
+        : (e.commandeId ? `Commande <b>${_ensEsc(e.commandeId)}</b> (hors du cache local)` : '<i>Chantier libre, sans commande</i>')}</div>
+    </div>`;
+
+  const hist = _ensEditId ? _insDuChantier(_ensEditId, true) : [];
+
+  host.innerHTML = `
+    <div class="modal-title">${creation ? 'Nouveau chantier d\u2019enseigne' : 'Fiche chantier'}
+      <button class="modal-close" onclick="closeModal('ensModal')" aria-label="Fermer">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    ${blocCmd}
+    <div class="ens-grp">
+      <div class="ens-grp-t">Client</div>
+      <div class="ens-grid2">
+        ${champ('ensClient', 'Nom du client *', e.client, 'Ex. Boutique Rasoa')}
+        ${champ('ensContact', 'Contact sur place', e.contact, '034 00 000 00')}
+      </div>
+    </div>
+    <div class="ens-grp">
+      <div class="ens-grp-t">Où poser</div>
+      <div class="ens-grid2">
+        ${champ('ensSite', 'Site *', e.site, 'Ex. Façade Analakely')}
+        ${champ('ensAdresse', 'Adresse', e.adresse, 'Rue, quartier, ville')}
+      </div>
+      ${champ('ensReperes', 'Repères d\u2019accès', e.reperes, 'Ex. en face de la pharmacie, portail bleu — accès camion possible')}
+      <p class="ens-hint">Un site OU une adresse suffit, mais il en faut un : une pose sans lieu ne se planifie pas.</p>
+    </div>
+    <div class="ens-grp">
+      <div class="ens-grp-t">L'enseigne</div>
+      <div class="ens-grid2">
+        ${liste('ensType', 'Type', e.type, _ENS_TYPES, 'À préciser')}
+        ${champ('ensDimensions', 'Dimensions', e.dimensions, 'Ex. 300 × 80 cm')}
+        ${liste('ensFixation', 'Fixation', e.fixation, _ENS_FIXATIONS, 'À définir')}
+        ${liste('ensElectricite', 'Électricité', e.electricite, _ENS_ELEC, 'À préciser')}
+      </div>
+    </div>
+    <div class="ens-grp">
+      <div class="ens-grp-t">État du chantier</div>
+      <div class="ens-stsel">
+        ${_ENS_STATUTS.map(s => `
+          <label class="ens-st${(e.statut || 'A_METRER') === s.code ? ' ens-st--on' : ''}"
+                 style="${(e.statut || 'A_METRER') === s.code ? 'background:' + s.bg + ';border-color:' + s.c + ';color:' + s.c : ''}"
+                 title="${_ensEsc(s.hint)}">
+            <input type="radio" name="ensStatut" value="${s.code}" ${(e.statut || 'A_METRER') === s.code ? 'checked' : ''} ${peut ? '' : 'disabled'}>
+            ${_ensEsc(s.label)}
+          </label>`).join('')}
+      </div>
+      <div class="ens-f" style="margin-top:10px">
+        <label for="ensNotes">Notes de chantier</label>
+        <textarea id="ensNotes" rows="3" placeholder="Ce que l\u2019équipe doit savoir avant de partir" ${peut ? '' : 'disabled'}>${_ensEsc(e.notes || '')}</textarea>
+      </div>
+    </div>
+    ${hist.length ? `
+    <div class="ens-grp">
+      <div class="ens-grp-t">Interventions <span class="ens-grp-h">${hist.length}</span></div>
+      ${hist.map(i => {
+        const tc = _insTypeConf(i.type), sc = _insStatutConf(i.statut);
+        return `<div class="ens-hline" onclick="closeModal('ensModal');insOuvrir('${i.id}','${i.enseigneId}')">
+          <span class="ens-tag" style="background:${tc.bg};color:${tc.c}">${_ensEsc(tc.label)}</span>
+          <span class="ens-hline-d">${_ensEsc(_dispDate(i.date) || i.date)}${i.heure ? ' · ' + _ensEsc(i.heure) : ''}</span>
+          <span class="ens-hline-e">${_ensEsc((i.equipe || []).map(_insNomPoseur).join(', ') || '—')}</span>
+          <span class="ens-badge" style="background:${sc.bg};color:${sc.c}">${_ensEsc(sc.label)}</span>
+        </div>`;
+      }).join('')}
+    </div>` : ''}
+    ${e.dateMAJ ? `<p class="ens-saved">Dernière modification le ${_ensEsc(e.dateMAJ)}${e.majPar ? ' par ' + _ensEsc(e.majPar) : ''}</p>` : ''}
+    <div class="ens-actions">
+      ${peut ? `<button class="ens-b ens-b--pri" onclick="ensEnregistrer()">Enregistrer</button>` : ''}
+      ${peut && !creation && _insPeutPlanifier() && e.statut !== 'ANNULEE' ? `
+        <button class="ens-b ens-b--sec" onclick="closeModal('ensModal');insOuvrir('','${_ensEditId}')">Planifier une intervention</button>` : ''}
+      <button class="ens-b ens-b--ghost" onclick="closeModal('ensModal')">Fermer</button>
+    </div>`;
+}
+
+function _ensCmdListHtml(){
+  const choix = _ensCmdChoix();
+  if (!_ensCmdPick.trim()) return '';
+  if (!choix.length) return '<div class="ens-cmdnone">Aucune commande trouvée</div>';
+  return choix.map(c => `
+    <div class="ens-cmditem" onclick="ensCmdChoisir('${c.id}')">
+      <b>${_ensEsc(_cmdRef(c))}</b> · ${_ensEsc(c.clientName || '—')}
+      <span class="ens-cmditem-s">${_ensEsc((c.items || []).map(i => i.name).join(', ').slice(0, 70))}</span>
+      <span class="ens-cmditem-m">${_ensEsc(fmt(c.total))}</span>
+    </div>`).join('');
+}
+
+function _ensCmdPickedHtml(id){
+  if (!id) return '<i>Chantier libre, sans commande</i>';
+  const c = (Array.isArray(commandes) ? commandes : []).find(x => String(x.id) === String(id));
+  if (!c) return `Commande <b>${_ensEsc(id)}</b>`;
+  return `<b>${_ensEsc(_cmdRef(c))}</b> · ${_ensEsc(c.clientName)} · ${_ensEsc(fmt(c.total))}
+    <button class="ens-mini" onclick="ensCmdChoisir('')">Détacher</button>`;
+}
+
+function ensCmdSearch(v){
+  _ensCmdPick = v;
+  const l = document.getElementById('ensCmdList');
+  if (l) l.innerHTML = _ensCmdListHtml();
+}
+
+// Choisir une commande préremplit ce qui est VIDE, et seulement ça : un champ
+// déjà corrigé à la main (une adresse de pose qui n'est pas l'adresse de
+// livraison, par exemple) ne doit pas être écrasé par la commande.
+function ensCmdChoisir(id){
+  const hid = document.getElementById('ensCommandeId');
+  if (hid) hid.value = id || '';
+  const c = id ? (Array.isArray(commandes) ? commandes : []).find(x => String(x.id) === String(id)) : null;
+  if (c){
+    const set = (elId, val) => {
+      const el = document.getElementById(elId);
+      if (el && !String(el.value || '').trim() && val) el.value = val;
+    };
+    set('ensClient',  c.clientName);
+    set('ensContact', c.clientContact);
+    set('ensAdresse', c.adresseLivraison);
+    set('ensSite',    c.adresseLivraison ? '' : '');
+  }
+  const p = document.getElementById('ensCmdPicked');
+  if (p) p.innerHTML = _ensCmdPickedHtml(id || '');
+  const l = document.getElementById('ensCmdList');
+  if (l) l.innerHTML = '';
+  _ensCmdPick = '';
+  const s = document.getElementById('ensCmdSearch');
+  if (s) s.value = '';
+}
+
+async function ensEnregistrer(){
+  if (!_ensPeutEcrire()){ showToast('Vous n\u2019avez pas le droit de modifier un chantier', 'error'); return; }
+  const val = id => { const el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; };
+  const client = val('ensClient');
+  const site = val('ensSite'), adresse = val('ensAdresse');
+  if (!client){ showToast('Le nom du client est requis', 'error'); return; }
+  if (!site && !adresse){ showToast('Indiquez au moins un site ou une adresse', 'error'); return; }
+
+  const stEl = document.querySelector('input[name="ensStatut"]:checked');
+  const ancien = _ensEditId ? _ensById(_ensEditId) : null;
+  const fiche = {
+    id:          _ensEditId || _ensUid('ENS_'),
+    commandeId:  val('ensCommandeId'),
+    client:      client,
+    contact:     val('ensContact'),
+    site:        site,
+    adresse:     adresse,
+    reperes:     val('ensReperes'),
+    type:        val('ensType'),
+    dimensions:  val('ensDimensions'),
+    fixation:    val('ensFixation'),
+    electricite: val('ensElectricite'),
+    statut:      (stEl && stEl.value) || 'A_METRER',
+    notes:       val('ensNotes'),
+    creePar:     (ancien && ancien.creePar) || _ensMoi(),
+    majPar:      _ensMoi()
+  };
+
+  // Optimiste : la carte doit bouger sous les doigts, la feuille suit.
+  const i = enseignes.findIndex(x => String(x.id) === String(fiche.id));
+  if (i >= 0) enseignes[i] = Object.assign({}, enseignes[i], fiche);
+  else enseignes.push(Object.assign({ timestamp:new Date().toISOString() }, fiche));
+  renderEnseignes();
+  closeModal('ensModal');
+
+  if (!APPS_SCRIPT_URL){ showToast('Hors connexion : le chantier n\u2019est pas partagé', 'error'); return; }
+  try {
+    const r = await apiCall({ action:'saveEnseigne', enseigne:fiche });
+    if (r && r.ok){ showToast(r.created ? 'Chantier créé' : 'Chantier enregistré'); return; }
+    showToast('Enregistrement refusé : ' + ((r && r.error) || 'réponse vide'), 'error');
+  } catch(err){
+    showToast('Enregistrement impossible : ' + (err && err.message ? err.message : 'réseau'), 'error');
+  }
+}
+
+/* ───────────────────────────────────────────────────────────────────────────
+   PAGE INSTALLATIONS — qui part où, quel jour
+   ─────────────────────────────────────────────────────────────────────────── */
+
+function _insMoisAffiche(){ return _insMois || _ensToday().slice(0, 7); }
+function _insMoisDecale(mois, n){
+  const [y, m] = mois.split('-').map(Number);
+  const d = new Date(y, m - 1 + n, 1);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+}
+function _insMoisLabel(mois){
+  const [y, m] = mois.split('-').map(Number);
+  const s = new Date(y, m - 1, 1).toLocaleDateString('fr-FR', { month:'long', year:'numeric' });
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+// Les interventions retenues par les filtres. Les ANNULÉES sortent toujours du
+// calendrier : garder une case pour une visite qui n'aura pas lieu ferait croire
+// l'équipe prise ce jour-là.
+function _insVisibles(){
+  return (Array.isArray(installations) ? installations : [])
+    .filter(i => i.statut !== 'ANNULEE')
+    .filter(i => !_insType || i.type === _insType)
+    .filter(i => !_insEquipeF || (i.equipe || []).includes(_insEquipeF));
+}
+
+function _insParJour(mois){
+  const map = {};
+  _insVisibles().forEach(i => {
+    if (String(i.date).slice(0, 7) !== mois) return;
+    (map[i.date] = map[i.date] || []).push(i);
+  });
+  Object.keys(map).forEach(d => map[d].sort((a, b) =>
+    String(a.heure || '99:99').localeCompare(String(b.heure || '99:99'))));
+  return map;
+}
+
+// Tous les poseurs qui apparaissent dans au moins une intervention, plus les
+// utilisateurs actifs des métiers qui posent : le filtre doit proposer quelqu'un
+// même le premier jour, quand aucune intervention n'existe encore.
+function _insPoseursConnus(){
+  const vus = {};
+  (Array.isArray(installations) ? installations : []).forEach(i =>
+    (i.equipe || []).forEach(u => { vus[u] = true; }));
+  (Array.isArray(localUsers) ? localUsers : [])
+    .filter(u => u.actif !== false && ['livreur','finition','operateur_prod','machiniste','chef_atelier'].includes(u.role))
+    .forEach(u => { vus[u.username] = true; });
+  return Object.keys(vus).sort((a, b) => _insNomPoseur(a).localeCompare(_insNomPoseur(b)));
+}
+
+function _insKpiHtml(mois){
+  const duMois = _insVisibles().filter(i => String(i.date).slice(0, 7) === mois);
+  const auj = _ensToday();
+  const aujList = _insVisibles().filter(i => i.date === auj);
+  const aPlan = _ensAPlanifier().length;
+  const retours = _insRetoursASaisir().length;
+  const carte = (label, val, sous, accent) => `
+    <div class="ens-kpi"${accent ? ' style="border-color:' + accent + '"' : ''}>
+      <p class="ens-kpi-l">${label}</p>
+      <p class="ens-kpi-v"${accent ? ' style="color:' + accent + '"' : ''}>${val}</p>
+      <p class="ens-kpi-s">${sous}</p>
+    </div>`;
+  return `<div class="ens-kpis">
+    ${carte('Aujourd\u2019hui', aujList.length, aujList.length ? aujList.map(i => _insTypeConf(i.type).label).join(' · ') : 'Personne sur la route')}
+    ${carte('Ce mois', duMois.length, 'Interventions planifiées ou faites')}
+    ${carte('À planifier', aPlan, 'Chantiers sans date', aPlan ? '#e8834a' : '')}
+    ${carte('Retours à saisir', retours, 'Visites passées sans réponse', retours ? '#dc2626' : '')}
+  </div>`;
+}
+
+function _insBarreHtml(mois){
+  const pills = [`<button class="ens-pill${_insType === '' ? ' ens-pill--on' : ''}" onclick="insSetType('')">Tous</button>`]
+    .concat(_INS_TYPES.map(t => `
+      <button class="ens-pill${_insType === t.code ? ' ens-pill--on' : ''}" onclick="insSetType('${t.code}')"
+        ${_insType === t.code ? 'style="background:' + t.bg + ';border-color:' + t.c + ';color:' + t.c + '"' : ''}>
+        ${_ensEsc(t.label)}</button>`)).join('');
+  const poseurs = _insPoseursConnus();
+  return `<div class="ens-bar">
+    <div class="ins-nav">
+      <button class="ens-b ens-b--ghost ins-navb" onclick="insMois(-1)" aria-label="Mois précédent">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+      </button>
+      <span class="ins-mois">${_ensEsc(_insMoisLabel(mois))}</span>
+      <button class="ens-b ens-b--ghost ins-navb" onclick="insMois(1)" aria-label="Mois suivant">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
+      <button class="ens-b ens-b--ghost" onclick="insMois(0)">Aujourd'hui</button>
+    </div>
+    <div class="ens-pills">${pills}</div>
+    <div class="ens-tools">
+      <select class="ens-search ins-sel" onchange="insSetEquipe(this.value)" aria-label="Filtrer par poseur">
+        <option value="">Toute l'équipe</option>
+        ${poseurs.map(u => `<option value="${_ensEsc(u)}"${_insEquipeF === u ? ' selected' : ''}>${_ensEsc(_insNomPoseur(u))}</option>`).join('')}
+      </select>
+      <div class="ens-vt">
+        <button class="ens-vt-b${_insVue === 'mois' ? ' ens-vt-b--on' : ''}" onclick="insSetVue('mois')">Mois</button>
+        <button class="ens-vt-b${_insVue === 'liste' ? ' ens-vt-b--on' : ''}" onclick="insSetVue('liste')">Liste</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+// Une puce de calendrier : l'heure, le client, le lieu. Le TYPE donne la
+// couleur — c'est ce qu'on lit de loin pour savoir si la journée est une
+// journée de pose ou de métrage.
+function _insChipHtml(i){
+  const e = _ensById(i.enseigneId);
+  const tc = _insTypeConf(i.type);
+  const fait = i.statut === 'FAITE';
+  return `<button class="ins-chip${fait ? ' ins-chip--fait' : ''}"
+      style="background:${tc.bg};border-left-color:${tc.c}"
+      onclick="insOuvrir('${i.id}','${i.enseigneId}')"
+      title="${_ensEsc(tc.label + ' · ' + ((e && e.client) || '') + ' · ' + _insLieu(i, e))}">
+    <span class="ins-chip-h" style="color:${tc.c}">${_ensEsc(i.heure || '—')}</span>
+    <span class="ins-chip-c">${_ensEsc((e && e.client) || 'Chantier supprimé')}</span>
+    <span class="ins-chip-l">${_ensEsc(_insLieu(i, e) || '')}</span>
+    ${(i.equipe || []).length ? `<span class="ins-chip-e">${_ensEsc(i.equipe.map(_insNomPoseur).join(', '))}</span>` : '<span class="ins-chip-e ins-chip-e--vide">équipe à désigner</span>'}
+  </button>`;
+}
+
+function _insGrilleHtml(mois){
+  const [y, m] = mois.split('-').map(Number);
+  const premier = new Date(y, m - 1, 1);
+  const nbJours = new Date(y, m, 0).getDate();
+  // Lundi en tête (getDay rend 0 pour dimanche).
+  const decal = (premier.getDay() + 6) % 7;
+  const parJour = _insParJour(mois);
+  const auj = _ensToday();
+  const peut = _insPeutPlanifier();
+
+  let cells = '';
+  for (let k = 0; k < decal; k++) cells += '<div class="ins-cell ins-cell--hors"></div>';
+  for (let j = 1; j <= nbJours; j++){
+    const ymd = mois + '-' + String(j).padStart(2, '0');
+    const items = parJour[ymd] || [];
+    const estAuj = ymd === auj;
+    const dow = new Date(y, m - 1, j).getDay();
+    cells += `<div class="ins-cell${estAuj ? ' ins-cell--auj' : ''}${(dow === 0) ? ' ins-cell--dim' : ''}">
+      <div class="ins-cell-h">
+        <span class="ins-cell-j">${j}</span>
+        ${items.length ? `<span class="ins-cell-n">${items.length}</span>` : ''}
+        ${peut ? `<button class="ins-add" onclick="insOuvrir('','','${ymd}')" title="Planifier une intervention le ${_ensEsc(_dispDate(ymd))}">+</button>` : ''}
+      </div>
+      <div class="ins-cell-b">${items.map(_insChipHtml).join('')}</div>
+    </div>`;
+  }
+  const jours = ['Lun','Mar','Mer','Jeu','Ven','Sam','Dim'];
+  // En-tête des jours et grille dans UN SEUL conteneur défilant : chacun dans le
+  // sien, ils défilaient séparément sur écran étroit et « Lun » ne tombait plus
+  // au-dessus de la colonne du lundi.
+  return `<div class="ins-cal"><div class="ins-cal-in">
+      <div class="ins-grid-head">${jours.map(d => `<div>${d}</div>`).join('')}</div>
+      <div class="ins-grid">${cells}</div>
+    </div></div>`;
+}
+
+function _insListeHtml(mois){
+  const parJour = _insParJour(mois);
+  const jours = Object.keys(parJour).sort();
+  if (!jours.length) return _insVideHtml(mois);
+  return `<div class="ins-liste">${jours.map(d => `
+    <div class="ins-lj">
+      <div class="ins-lj-t">${_ensEsc(new Date(d + 'T00:00:00').toLocaleDateString('fr-FR', { weekday:'long', day:'numeric', month:'long' }))}
+        <span class="ens-pill-n">${parJour[d].length}</span></div>
+      <div class="ins-lj-b">${parJour[d].map(_insChipHtml).join('')}</div>
+    </div>`).join('')}</div>`;
+}
+
+function _insVideHtml(mois){
+  const cause = !_ensLoaded && APPS_SCRIPT_URL
+    ? { t:'Chargement du planning…', s:'La feuille Installations est en cours de lecture.' }
+    : (_insType || _insEquipeF)
+      ? { t:'Rien ne correspond à ce filtre', s:'Essayez « Tous » ou toute l\u2019équipe.' }
+      : { t:'Aucune intervention en ' + _insMoisLabel(mois).toLowerCase(), s:'Planifiez-en une depuis un chantier, ou avec le + d\u2019une journée.' };
+  return `<div class="ens-empty">
+    <div class="ens-empty-i">
+      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+    </div>
+    <p class="ens-empty-t">${_ensEsc(cause.t)}</p>
+    <p class="ens-empty-s">${_ensEsc(cause.s)}</p>
+  </div>`;
+}
+
+// Bande « à planifier » : les chantiers qui attendent une date. Elle est EN HAUT
+// de la page, avant le calendrier — c'est la seule chose qu'on puisse oublier,
+// un calendrier se regarde tout seul.
+function _insAPlanifierHtml(){
+  const list = _ensAPlanifier();
+  if (!list.length) return '';
+  const peut = _insPeutPlanifier();
+  return `<div class="ins-band ins-band--todo">
+    <div class="ins-band-t">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+      À planifier <span class="ens-pill-n">${list.length}</span>
+      <span class="ins-band-s">Chantiers qui demandent une visite et n'ont aucune date devant eux</span>
+    </div>
+    <div class="ins-band-b">${list.map(e => {
+      const st = _ensStatutConf(e.statut);
+      return `<div class="ins-todo">
+        <span class="ens-badge" style="background:${st.bg};color:${st.c}">${_ensEsc(st.label)}</span>
+        <span class="ins-todo-c">${_ensEsc(e.client)}</span>
+        <span class="ins-todo-l">${_ensEsc(e.site || e.adresse || '')}</span>
+        ${e.type ? `<span class="ens-tag">${_ensEsc(e.type)}</span>` : ''}
+        ${peut ? `<button class="ens-mini" onclick="insOuvrir('','${e.id}')">Planifier</button>`
+               : `<button class="ens-mini" onclick="ensOuvrir('${e.id}')">Voir</button>`}
+      </div>`;
+    }).join('')}</div>
+  </div>`;
+}
+
+// Bande « retours à saisir » : les visites passées encore marquées planifiées.
+function _insRetoursHtml(){
+  const list = _insRetoursASaisir();
+  if (!list.length) return '';
+  const peut = _insPeutPlanifier();
+  return `<div class="ins-band ins-band--late">
+    <div class="ins-band-t">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      Retours à saisir <span class="ens-pill-n">${list.length}</span>
+      <span class="ins-band-s">La date est passée et personne n'a dit si l'équipe y était allée</span>
+    </div>
+    <div class="ins-band-b">${list.slice(0, 12).map(i => {
+      const e = _ensById(i.enseigneId), tc = _insTypeConf(i.type);
+      return `<div class="ins-todo">
+        <span class="ens-tag" style="background:${tc.bg};color:${tc.c}">${_ensEsc(tc.label)}</span>
+        <span class="ins-todo-d">${_ensEsc(_dispDate(i.date) || i.date)}</span>
+        <span class="ins-todo-c">${_ensEsc((e && e.client) || '—')}</span>
+        <span class="ins-todo-l">${_ensEsc(_insLieu(i, e))}</span>
+        ${peut ? `<button class="ens-mini" onclick="insStatut('${i.id}','FAITE')">C'est fait</button>
+                  <button class="ens-mini" onclick="insOuvrir('${i.id}','${i.enseigneId}')">Ouvrir</button>`
+               : `<button class="ens-mini" onclick="insOuvrir('${i.id}','${i.enseigneId}')">Voir</button>`}
+      </div>`;
+    }).join('')}
+    ${list.length > 12 ? `<p class="ens-hint">… et ${list.length - 12} autres, visibles dans les mois précédents.</p>` : ''}
+    </div>
+  </div>`;
+}
+
+// Charge par poseur sur le mois affiché : qui part beaucoup, qui ne part jamais.
+function _insChargeHtml(mois){
+  const duMois = _insVisibles().filter(i => String(i.date).slice(0, 7) === mois);
+  if (!duMois.length) return '';
+  const par = {};
+  duMois.forEach(i => (i.equipe || []).forEach(u => { par[u] = (par[u] || 0) + 1; }));
+  const noms = Object.keys(par).sort((a, b) => par[b] - par[a]);
+  const sansEquipe = duMois.filter(i => !(i.equipe || []).length).length;
+  if (!noms.length && !sansEquipe) return '';
+  const max = Math.max.apply(null, noms.map(u => par[u]).concat([1]));
+  return `<div class="ins-charge">
+    <div class="ins-band-t">Charge de l'équipe <span class="ins-band-s">Interventions du mois affiché</span></div>
+    <div class="ins-charge-b">
+      ${noms.map(u => `<div class="ins-chg">
+        <span class="ins-chg-n">${_ensEsc(_insNomPoseur(u))}</span>
+        <span class="ins-chg-bar"><i style="width:${Math.round(par[u] / max * 100)}%"></i></span>
+        <span class="ins-chg-v">${par[u]}</span>
+      </div>`).join('')}
+      ${sansEquipe ? `<p class="ens-hint">${sansEquipe} intervention${sansEquipe > 1 ? 's' : ''} sans équipe désignée — personne ne sait encore qui part.</p>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderInstallations(){
+  _ensInjectStyle();
+  const host = document.getElementById('insContainer');
+  if (!host) return;
+  if (!_insVue) _insVue = (window.innerWidth <= 760) ? 'liste' : 'mois';
+  const mois = _insMoisAffiche();
+
+  const acts = document.getElementById('insTopActions');
+  if (acts){
+    acts.innerHTML = `
+      ${_insPeutPlanifier() ? `<button class="ens-b ens-b--pri" onclick="insOuvrir('')">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Planifier</button>` : ''}
+      <button class="ens-b ens-b--ghost" onclick="insImprimer()" title="Imprimer le planning du mois">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+        Imprimer</button>
+      <button class="ens-b ens-b--ghost" onclick="insRefresh()" title="Relire la feuille Installations">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+        Actualiser</button>`;
+  }
+
+  const corps = (_insVue === 'liste')
+    ? _insListeHtml(mois)
+    : (Object.keys(_insParJour(mois)).length ? _insGrilleHtml(mois) : _insGrilleHtml(mois) + _insVideHtml(mois));
+
+  host.innerHTML = _insKpiHtml(mois) + _insAPlanifierHtml() + _insRetoursHtml()
+    + _insBarreHtml(mois) + corps + _insChargeHtml(mois);
+  _insMajBadge();
+}
+
+function insMois(n){
+  _insMois = n === 0 ? _ensToday().slice(0, 7) : _insMoisDecale(_insMoisAffiche(), n);
+  renderInstallations();
+}
+function insSetType(c){ _insType = (_insType === c && c !== '') ? '' : c; renderInstallations(); }
+function insSetEquipe(u){ _insEquipeF = u || ''; renderInstallations(); }
+function insSetVue(v){ _insVue = v; renderInstallations(); }
+async function insRefresh(){
+  await Promise.all([_ensLoadFromScript(), loadCommandesFromScript().catch(()=>{})]);
+  renderInstallations();
+  showToast('Planning actualisé');
+}
+
+// Pastille de navigation : ce qui part AUJOURD'HUI. Pas le mois, pas les
+// retards — le chiffre d'une pastille doit se lire sans réfléchir.
+function _insMajBadge(){
+  const b = document.getElementById('navInsBadge');
+  if (!b) return;
+  const n = _insVisibles().filter(i => i.date === _ensToday()
+    && (i.statut === 'PLANIFIEE' || i.statut === 'EN_COURS')).length;
+  b.textContent = String(n);
+  b.style.display = n ? '' : 'none';
+}
+
+// ── Planifier / modifier une intervention ──────────────────────────────────
+// `dateDefaut` vient du « + » d'une case du calendrier : on ouvre le modal déjà
+// posé sur CE jour-là, sinon le geste de cliquer un jour ne servirait à rien.
+function insOuvrir(id, enseigneId, dateDefaut){
+  if (!_insPeutPlanifier() && !id){ showToast('Vous n\u2019avez pas le droit de planifier', 'error'); return; }
+  _insEditId  = id || '';
+  const i = id ? (installations.find(x => String(x.id) === String(id)) || null) : null;
+  _insEditEns = (i && i.enseigneId) || enseigneId || '';
+  _insRenderModal(i, dateDefaut || '');
+  openModal('insModal');
+}
+
+function _insRenderModal(i, dateDefaut){
+  const host = document.getElementById('insModalBody');
+  if (!host) return;
+  const peut = _insPeutPlanifier();
+  const creation = !i;
+  const e = _ensById(_insEditEns);
+  const cmd = e ? _ensCommande(e) : null;
+  const equipe = (i && i.equipe) || [];
+  const chef = (i && i.chefPose) || '';
+
+  // Sans chantier choisi (bouton « Planifier » de la topbar), on demande d'abord
+  // lequel : une intervention sans chantier n'a ni client ni adresse.
+  const chantiers = (Array.isArray(enseignes) ? enseignes : [])
+    .filter(x => x.statut !== 'ANNULEE' && x.statut !== 'POSEE')
+    .sort((a, b) => String(a.client).localeCompare(String(b.client)));
+
+  const selChantier = creation && !_insEditEns ? `
+    <div class="ens-grp">
+      <div class="ens-grp-t">Chantier *</div>
+      <select id="insEnseigneId" onchange="insChangerChantier(this.value)">
+        <option value="">— Choisir un chantier —</option>
+        ${chantiers.map(x => `<option value="${_ensEsc(x.id)}">${_ensEsc(x.client)} — ${_ensEsc(x.site || x.adresse || '')}${x.type ? ' (' + _ensEsc(x.type) + ')' : ''}</option>`).join('')}
+      </select>
+      ${chantiers.length ? '' : '<p class="ens-hint">Aucun chantier ouvert. Créez-en un sur la page Enseignes.</p>'}
+    </div>` : `<input type="hidden" id="insEnseigneId" value="${_ensEsc(_insEditEns)}">`;
+
+  const ctx = e ? `
+    <div class="ens-ctx">
+      <div class="ens-ctx-ref">${_ensEsc(e.client)} · ${_ensEsc(e.site || e.adresse || '')}</div>
+      <div class="ens-ctx-sub">${[e.type, e.dimensions, e.fixation, e.electricite].filter(Boolean).map(_ensEsc).join(' · ') || '—'}</div>
+      ${e.adresse ? `<div class="ens-ctx-sub">${_ensEsc(e.adresse)}${e.reperes ? ' — ' + _ensEsc(e.reperes) : ''}</div>` : ''}
+      ${e.contact ? `<div class="ens-ctx-sub">Contact sur place : <b>${_ensEsc(e.contact)}</b></div>` : ''}
+      ${cmd ? `<div class="ens-ctx-sub">${_ensEsc(_cmdRef(cmd))} · ${_ensEsc(fmt(cmd.total))}${cmd.restant ? ' · <b>reste ' + _ensEsc(fmt(cmd.restant)) + '</b>' : ''}</div>` : ''}
+      ${e.notes ? `<div class="ens-ctx-note">${_ensEsc(e.notes)}</div>` : ''}
+    </div>` : '';
+
+  const poseurs = (Array.isArray(localUsers) ? localUsers : [])
+    .filter(u => u.actif !== false)
+    .sort((a, b) => String(a.label || a.username).localeCompare(String(b.label || b.username)));
+
+  host.innerHTML = `
+    <div class="modal-title">${creation ? 'Planifier une intervention' : 'Intervention'}
+      <button class="modal-close" onclick="closeModal('insModal')" aria-label="Fermer">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    ${selChantier}
+    <div id="insCtx">${ctx}</div>
+    <div class="ens-grp">
+      <div class="ens-grp-t">Nature</div>
+      <div class="ens-stsel">
+        ${_INS_TYPES.map(t => `
+          <label class="ens-st${((i && i.type) || 'POSE') === t.code ? ' ens-st--on' : ''}"
+                 style="${((i && i.type) || 'POSE') === t.code ? 'background:' + t.bg + ';border-color:' + t.c + ';color:' + t.c : ''}">
+            <input type="radio" name="insType" value="${t.code}" ${((i && i.type) || 'POSE') === t.code ? 'checked' : ''} ${peut ? '' : 'disabled'}>
+            ${_ensEsc(t.label)}
+          </label>`).join('')}
+      </div>
+    </div>
+    <div class="ens-grp">
+      <div class="ens-grp-t">Quand</div>
+      <div class="ens-grid3">
+        <div class="ens-f">
+          <label for="insDate">Date *</label>
+          <input id="insDate" type="date" value="${_ensEsc((i && i.date) || dateDefaut || _ensToday())}" ${peut ? '' : 'disabled'}>
+        </div>
+        <div class="ens-f">
+          <label for="insHeure">Heure de rendez-vous</label>
+          <input id="insHeure" type="time" value="${_ensEsc((i && i.heure) || '')}" ${peut ? '' : 'disabled'}>
+        </div>
+        <div class="ens-f">
+          <label for="insDuree">Durée estimée (h)</label>
+          <input id="insDuree" type="number" min="0" step="0.5" value="${i && i.dureeH ? _ensEsc(i.dureeH) : ''}" placeholder="2" ${peut ? '' : 'disabled'}>
+        </div>
+      </div>
+    </div>
+    <div class="ens-grp">
+      <div class="ens-grp-t">Qui pose <span class="ens-grp-h">cochez l'équipe, désignez le chef</span></div>
+      <div class="ins-eq">
+        ${poseurs.map(u => `
+          <label class="ins-eq-u${equipe.includes(u.username) ? ' ins-eq-u--on' : ''}">
+            <input type="checkbox" class="ins-eq-c" value="${_ensEsc(u.username)}" ${equipe.includes(u.username) ? 'checked' : ''} ${peut ? '' : 'disabled'}
+                   onchange="insMajChefs()">
+            <span>${_ensEsc(u.label || u.username)}</span>
+            <span class="ins-eq-r">${_ensEsc(ROLE_LABELS[u.role] || u.role)}</span>
+          </label>`).join('')}
+      </div>
+      <div class="ens-grid2" style="margin-top:10px">
+        <div class="ens-f">
+          <label for="insChef">Chef de pose</label>
+          <select id="insChef" ${peut ? '' : 'disabled'}>
+            <option value="">— À désigner —</option>
+            ${poseurs.filter(u => equipe.includes(u.username)).map(u =>
+              `<option value="${_ensEsc(u.username)}"${chef === u.username ? ' selected' : ''}>${_ensEsc(u.label || u.username)}</option>`).join('')}
+          </select>
+        </div>
+        ${peut ? `<div class="ens-f">
+          <label for="insVehicule">Véhicule</label>
+          <input id="insVehicule" type="text" value="${_ensEsc((i && i.vehicule) || '')}" placeholder="Camionnette, moto, taxi-be…">
+        </div>` : `<div class="ens-f"><label>Véhicule</label><input type="text" value="${_ensEsc((i && i.vehicule) || '')}" disabled></div>`}
+      </div>
+      <p class="ens-hint">Le chef de pose est forcément dans l'équipe : s'il n'y est pas, il y est ajouté.</p>
+    </div>
+    <div class="ens-grp">
+      <div class="ens-grp-t">Lieu <span class="ens-grp-h">laissez vide = le site du chantier</span></div>
+      <input id="insLieu" class="ens-search" type="text" value="${_ensEsc((i && i.lieu) || '')}"
+             placeholder="${_ensEsc(e ? (e.site || e.adresse || '') : 'Adresse de l\u2019intervention')}" ${peut ? '' : 'disabled'}>
+    </div>
+    <div class="ens-grp">
+      <div class="ens-grp-t">État</div>
+      <div class="ens-stsel">
+        ${_INS_STATUTS.map(s => `
+          <label class="ens-st${((i && i.statut) || 'PLANIFIEE') === s.code ? ' ens-st--on' : ''}"
+                 style="${((i && i.statut) || 'PLANIFIEE') === s.code ? 'background:' + s.bg + ';border-color:' + s.c + ';color:' + s.c : ''}">
+            <input type="radio" name="insStatut" value="${s.code}" ${((i && i.statut) || 'PLANIFIEE') === s.code ? 'checked' : ''} ${peut ? '' : 'disabled'}>
+            ${_ensEsc(s.label)}
+          </label>`).join('')}
+      </div>
+      <div class="ens-f" style="margin-top:10px">
+        <label for="insNotes">Consigne avant départ</label>
+        <textarea id="insNotes" rows="2" placeholder="Matériel à emporter, accès, personne à prévenir" ${peut ? '' : 'disabled'}>${_ensEsc((i && i.notes) || '')}</textarea>
+      </div>
+      <div class="ens-f">
+        <label for="insCR">Compte rendu au retour</label>
+        <textarea id="insCR" rows="2" placeholder="Ce qui s\u2019est passé sur place" ${peut ? '' : 'disabled'}>${_ensEsc((i && i.compteRendu) || '')}</textarea>
+      </div>
+    </div>
+    ${i && i.majLe ? `<p class="ens-saved">Dernière modification le ${_ensEsc(i.majLe)}${i.majPar ? ' par ' + _ensEsc(i.majPar) : ''}</p>` : ''}
+    <div class="ens-actions">
+      ${peut ? `<button class="ens-b ens-b--pri" onclick="insEnregistrer()">Enregistrer</button>` : ''}
+      ${peut && !creation ? `<button class="ens-b ens-b--dan" onclick="insSupprimer('${i.id}')">Supprimer</button>` : ''}
+      ${e ? `<button class="ens-b ens-b--ghost" onclick="closeModal('insModal');ensOuvrir('${e.id}')">Voir le chantier</button>` : ''}
+      <button class="ens-b ens-b--ghost" onclick="closeModal('insModal')">Fermer</button>
+    </div>`;
+}
+
+// Changer de chantier dans le modal : on redessine l'encart de contexte, car
+// c'est lui qui porte l'adresse et le contact que le poseur va lire.
+function insChangerChantier(id){
+  _insEditEns = id || '';
+  const host = document.getElementById('insCtx');
+  const e = _ensById(id);
+  if (!host) return;
+  if (!e){ host.innerHTML = ''; return; }
+  const cmd = _ensCommande(e);
+  host.innerHTML = `
+    <div class="ens-ctx">
+      <div class="ens-ctx-ref">${_ensEsc(e.client)} · ${_ensEsc(e.site || e.adresse || '')}</div>
+      <div class="ens-ctx-sub">${[e.type, e.dimensions, e.fixation, e.electricite].filter(Boolean).map(_ensEsc).join(' · ') || '—'}</div>
+      ${e.adresse ? `<div class="ens-ctx-sub">${_ensEsc(e.adresse)}${e.reperes ? ' — ' + _ensEsc(e.reperes) : ''}</div>` : ''}
+      ${e.contact ? `<div class="ens-ctx-sub">Contact sur place : <b>${_ensEsc(e.contact)}</b></div>` : ''}
+      ${cmd ? `<div class="ens-ctx-sub">${_ensEsc(_cmdRef(cmd))} · ${_ensEsc(fmt(cmd.total))}</div>` : ''}
+      ${e.notes ? `<div class="ens-ctx-note">${_ensEsc(e.notes)}</div>` : ''}
+    </div>`;
+  const lieu = document.getElementById('insLieu');
+  if (lieu) lieu.placeholder = e.site || e.adresse || '';
+}
+
+// La liste « chef de pose » ne propose que des gens cochés : désigner un chef
+// absent de l'équipe n'a pas de sens, et le serveur le rajouterait d'office.
+function insMajChefs(){
+  const coches = Array.from(document.querySelectorAll('.ins-eq-c:checked')).map(c => c.value);
+  const sel = document.getElementById('insChef');
+  if (!sel) return;
+  const avant = sel.value;
+  sel.innerHTML = '<option value="">— À désigner —</option>'
+    + coches.map(u => `<option value="${_ensEsc(u)}"${avant === u ? ' selected' : ''}>${_ensEsc(_insNomPoseur(u))}</option>`).join('');
+  document.querySelectorAll('.ins-eq-u').forEach(l => {
+    const c = l.querySelector('.ins-eq-c');
+    l.classList.toggle('ins-eq-u--on', !!(c && c.checked));
+  });
+}
+
+async function insEnregistrer(){
+  if (!_insPeutPlanifier()){ showToast('Vous n\u2019avez pas le droit de planifier', 'error'); return; }
+  const val = id => { const el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; };
+  const enseigneId = val('insEnseigneId') || _insEditEns;
+  if (!enseigneId){ showToast('Choisissez le chantier', 'error'); return; }
+  const date = val('insDate');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)){ showToast('La date est requise', 'error'); return; }
+
+  const equipe = Array.from(document.querySelectorAll('.ins-eq-c:checked')).map(c => c.value);
+  const ancien = _insEditId ? installations.find(x => String(x.id) === String(_insEditId)) : null;
+  const tEl = document.querySelector('input[name="insType"]:checked');
+  const sEl = document.querySelector('input[name="insStatut"]:checked');
+  const it = {
+    id:          _insEditId || _ensUid('INST_'),
+    enseigneId:  enseigneId,
+    type:        (tEl && tEl.value) || 'POSE',
+    date:        date,
+    heure:       val('insHeure'),
+    dureeH:      Number(val('insDuree')) || 0,
+    equipe:      equipe,
+    chefPose:    val('insChef'),
+    vehicule:    val('insVehicule'),
+    lieu:        val('insLieu'),
+    statut:      (sEl && sEl.value) || 'PLANIFIEE',
+    notes:       val('insNotes'),
+    compteRendu: val('insCR'),
+    photos:      (ancien && ancien.photos) || [],
+    creePar:     (ancien && ancien.creePar) || _ensMoi(),
+    majPar:      _ensMoi()
+  };
+  // Miroir de la règle du serveur, pour que l'écran optimiste dise la même chose
+  // que la feuille : le chef est dans l'équipe, et sans chef désigné c'est le
+  // premier coché qui répond du chantier.
+  if (it.chefPose && !it.equipe.includes(it.chefPose)) it.equipe.unshift(it.chefPose);
+  if (!it.chefPose && it.equipe.length) it.chefPose = it.equipe[0];
+
+  const k = installations.findIndex(x => String(x.id) === String(it.id));
+  if (k >= 0) installations[k] = Object.assign({}, installations[k], it);
+  else installations.push(it);
+  renderInstallations();
+  if (document.getElementById('page-enseignes')?.classList.contains('active')) renderEnseignes();
+  closeModal('insModal');
+
+  if (!APPS_SCRIPT_URL){ showToast('Hors connexion : l\u2019intervention n\u2019est pas partagée', 'error'); return; }
+  try {
+    const r = await apiCall({ action:'saveInstallation', installation:it });
+    if (r && r.ok){ showToast(r.created ? 'Intervention planifiée' : 'Intervention enregistrée'); return; }
+    showToast('Enregistrement refusé : ' + ((r && r.error) || 'réponse vide'), 'error');
+  } catch(err){
+    showToast('Enregistrement impossible : ' + (err && err.message ? err.message : 'réseau'), 'error');
+  }
+}
+
+// Le geste du retour de chantier, sans rouvrir la fiche. Ne touche QUE le
+// statut : la date et l'équipe restent celles qui avaient été planifiées.
+async function insStatut(id, statut){
+  if (!_insPeutPlanifier()){ showToast('Vous n\u2019avez pas le droit de modifier le planning', 'error'); return; }
+  const k = installations.findIndex(x => String(x.id) === String(id));
+  if (k < 0) return;
+  installations[k] = Object.assign({}, installations[k], { statut:statut, majPar:_ensMoi() });
+  renderInstallations();
+  if (!APPS_SCRIPT_URL){ showToast('Hors connexion : le changement n\u2019est pas partagé', 'error'); return; }
+  try {
+    const r = await apiCall({ action:'setInstallationStatut', id:id, statut:statut, majPar:_ensMoi() });
+    if (r && r.ok){ showToast('Intervention marquée ' + _insStatutConf(statut).label.toLowerCase()); return; }
+    showToast('Changement refusé : ' + ((r && r.error) || 'réponse vide'), 'error');
+  } catch(err){
+    showToast('Changement impossible : ' + (err && err.message ? err.message : 'réseau'), 'error');
+  }
+}
+
+async function insSupprimer(id){
+  if (!_insPeutPlanifier()){ showToast('Vous n\u2019avez pas le droit de supprimer', 'error'); return; }
+  const i = installations.find(x => String(x.id) === String(id));
+  if (!i) return;
+  const e = _ensById(i.enseigneId);
+  if (!confirm('Supprimer cette intervention du ' + (_dispDate(i.date) || i.date)
+      + ((e && e.client) ? ' pour ' + e.client : '') + ' ?\n\nLe chantier, lui, est conservé.')) return;
+  installations = installations.filter(x => String(x.id) !== String(id));
+  renderInstallations();
+  closeModal('insModal');
+  if (!APPS_SCRIPT_URL){ showToast('Hors connexion : la suppression n\u2019est pas partagée', 'error'); return; }
+  try {
+    const r = await apiCall({ action:'deleteInstallation', id:id, majPar:_ensMoi() });
+    if (r && r.ok){ showToast('Intervention supprimée'); return; }
+    showToast('Suppression refusée : ' + ((r && r.error) || 'réponse vide'), 'error');
+  } catch(err){
+    showToast('Suppression impossible : ' + (err && err.message ? err.message : 'réseau'), 'error');
+  }
+}
+
+// Impression : la feuille de route du mois, une ligne par intervention. C'est
+// ce qu'on affiche au mur de l'atelier et ce que le chef d'équipe emporte.
+function insImprimer(){
+  const mois = _insMoisAffiche();
+  const parJour = _insParJour(mois);
+  const jours = Object.keys(parJour).sort();
+  const lignes = jours.map(d => {
+    const tete = `<tr class="j"><td colspan="6">${new Date(d + 'T00:00:00')
+      .toLocaleDateString('fr-FR', { weekday:'long', day:'numeric', month:'long' })}</td></tr>`;
+    return tete + parJour[d].map(i => {
+      const e = _ensById(i.enseigneId);
+      return `<tr>
+        <td>${_ensEsc(i.heure || '')}</td>
+        <td>${_ensEsc(_insTypeConf(i.type).label)}</td>
+        <td>${_ensEsc((e && e.client) || '')}</td>
+        <td>${_ensEsc(_insLieu(i, e))}</td>
+        <td>${_ensEsc((i.equipe || []).map(_insNomPoseur).join(', '))}</td>
+        <td>${_ensEsc(i.vehicule || '')}</td>
+      </tr>`;
+    }).join('');
+  }).join('');
+
+  const html = `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+    <title>Installations — ${_insMoisLabel(mois)}</title>
+    <style>
+      body{font-family:'DM Sans',Arial,sans-serif;color:#1c1917;margin:18px}
+      h1{font-size:17pt;margin:0 0 2px}
+      .sub{font-size:9pt;color:#78716c;margin:0 0 14px}
+      table{width:100%;border-collapse:collapse;font-size:9.5pt}
+      th{text-align:left;font-size:8pt;text-transform:uppercase;letter-spacing:.05em;color:#78716c;
+         border-bottom:1.5px solid #1a4a3a;padding:5px 6px}
+      td{padding:5px 6px;border-bottom:1px solid #e5e3df;vertical-align:top}
+      tr.j td{background:#e8f4f0;font-weight:700;color:#1a4a3a;text-transform:capitalize;padding:6px}
+      .foot{margin-top:14px;font-size:8pt;color:#a8a29e}
+    </style></head><body>
+    <h1>Installations — ${_insMoisLabel(mois)}</h1>
+    <p class="sub">FOREVER MG · ${jours.length} journée${jours.length > 1 ? 's' : ''} d'intervention · édité le ${new Date().toLocaleDateString('fr-FR')}</p>
+    <table><thead><tr><th style="width:52px">Heure</th><th style="width:80px">Nature</th>
+      <th style="width:20%">Client</th><th>Lieu</th><th style="width:22%">Équipe</th><th style="width:90px">Véhicule</th></tr></thead>
+    <tbody>${lignes || '<tr><td colspan="6">Aucune intervention ce mois-ci.</td></tr>'}</tbody></table>
+    <p class="foot">Les interventions annulées ne figurent pas sur cette feuille.</p></body></html>`;
+
+  if (typeof _pcfOpenReportWindow === 'function') _pcfOpenReportWindow(html, 'Installations — ' + _insMoisLabel(mois));
+  else { const w = window.open('', '_blank'); if (w){ w.document.write(html); w.document.close(); w.print(); } }
+}
+
+// ── Style du module (injecté une fois, comme les autres modules autonomes) ──
+function _ensInjectStyle(){
+  if (document.getElementById('ens-style')) return;
+  const st = document.createElement('style');
+  st.id = 'ens-style';
+  st.textContent = `
+  /* KPI */
+  .ens-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}
+  .ens-kpi{background:var(--color-surface,#fff);border:1px solid var(--color-border,#e5e3df);
+    border-radius:14px;padding:14px 16px}
+  .ens-kpi-l{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;
+    color:#a8a29e;margin:0 0 4px}
+  .ens-kpi-v{font-size:28px;font-weight:800;line-height:1;color:#1c1917;margin:0;font-variant-numeric:tabular-nums}
+  .ens-kpi-s{font-size:11px;line-height:1.35;color:#a8a29e;margin:5px 0 0}
+
+  /* Barre de filtres */
+  .ens-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+  .ens-pills{display:flex;gap:6px;flex-wrap:wrap}
+  .ens-pill{padding:5px 11px;border-radius:99px;border:1px solid var(--color-border,#e5e3df);
+    background:#fff;color:#57534e;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit}
+  .ens-pill:hover{background:#f5f5f4}
+  .ens-pill--on{background:#1a4a3a;border-color:#1a4a3a;color:#fff}
+  .ens-pill-n{display:inline-block;margin-left:5px;font-weight:800;font-variant-numeric:tabular-nums;opacity:.75}
+  .ens-tools{display:flex;gap:8px;align-items:center;margin-left:auto;flex-wrap:wrap}
+  .ens-search{padding:7px 11px;border:1px solid var(--color-border,#e5e3df);border-radius:9px;
+    font-size:13px;font-family:inherit;background:#fff;color:#1c1917;min-width:230px;box-sizing:border-box}
+  .ens-search:focus{outline:none;border-color:#1a4a3a;box-shadow:0 0 0 3px rgba(26,74,58,.12)}
+  .ens-count{font-size:11.5px;color:#a8a29e;margin:0 0 10px 2px}
+  .ens-vt{display:flex;border:1px solid var(--color-border,#e5e3df);border-radius:9px;overflow:hidden}
+  .ens-vt-b{padding:7px 13px;border:0;background:#fff;color:#57534e;font-size:12.5px;font-weight:600;
+    cursor:pointer;font-family:inherit}
+  .ens-vt-b--on{background:#1a4a3a;color:#fff}
+
+  /* Boutons */
+  .ens-b{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:9px;
+    font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;border:1px solid transparent;transition:background .15s}
+  .ens-b--pri{background:#1a4a3a;color:#fff}      .ens-b--pri:hover{background:#153d30}
+  .ens-b--sec{background:#e8834a;color:#fff}      .ens-b--sec:hover{background:#d4723b}
+  .ens-b--dan{background:#dc2626;color:#fff}      .ens-b--dan:hover{background:#b91c1c}
+  .ens-b--ghost{background:#fff;color:#57534e;border-color:var(--color-border,#e5e3df)}
+  .ens-b--ghost:hover{background:#f5f5f4}
+  .ens-mini{padding:3px 9px;border-radius:99px;border:1px solid #e8834a;background:#fdf0e8;color:#c2410c;
+    font-size:11px;font-weight:700;cursor:pointer;font-family:inherit}
+  .ens-mini:hover{background:#fbe3d4}
+
+  /* Cartes de chantier */
+  .ens-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
+  .ens-card{background:#fff;border:1px solid var(--color-border,#e5e3df);border-radius:14px;
+    padding:14px 15px;display:flex;flex-direction:column;gap:9px}
+  .ens-card-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+  .ens-card-site{font-size:14.5px;font-weight:700;color:#1c1917;line-height:1.25}
+  .ens-card-cli{font-size:12px;color:#78716c;margin-top:2px}
+  .ens-badge{padding:2px 9px;border-radius:99px;font-size:11px;font-weight:700;white-space:nowrap}
+  .ens-card-meta{display:flex;gap:5px;flex-wrap:wrap}
+  .ens-tag{padding:2px 8px;border-radius:99px;background:#f5f5f4;color:#57534e;font-size:11px;font-weight:600}
+  .ens-tag--cmd{background:#e8f4f0;color:#1a4a3a}
+  .ens-tag--libre{background:#fff;color:#a8a29e;border:1px dashed var(--color-border,#e5e3df)}
+  .ens-card-adr{font-size:11.5px;color:#78716c;line-height:1.4}
+  .ens-rdv{display:flex;align-items:center;gap:6px;padding:7px 10px;border-radius:9px;
+    font-size:12px;line-height:1.35}
+  .ens-rdv--none{background:#fef3c7;color:#92400e}
+  .ens-card-hist{font-size:11px;color:#a8a29e}
+  .ens-card-acts{display:flex;gap:7px;margin-top:2px}
+
+  /* État vide */
+  .ens-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;
+    padding:46px 20px;text-align:center}
+  .ens-empty-i{width:48px;height:48px;border-radius:13px;background:#f5f5f4;display:flex;
+    align-items:center;justify-content:center;color:#a8a29e;margin-bottom:11px}
+  .ens-empty-t{font-size:14px;font-weight:600;color:#78716c;margin:0}
+  .ens-empty-s{font-size:12px;color:#a8a29e;margin:3px 0 0}
+
+  /* Calendrier */
+  .ins-nav{display:flex;align-items:center;gap:7px}
+  .ins-navb{padding:7px 9px}
+  .ins-mois{font-size:14.5px;font-weight:700;color:#1c1917;min-width:150px;text-align:center}
+  .ins-sel{min-width:170px}
+  .ins-cal{overflow-x:auto;padding-bottom:2px}
+  .ins-cal-in{min-width:0}
+  .ins-grid-head{display:grid;grid-template-columns:repeat(7,1fr);gap:7px;margin-bottom:6px}
+  .ins-grid-head>div{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;
+    color:#a8a29e;text-align:center}
+  .ins-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:7px}
+  .ins-cell{min-height:104px;background:#fff;border:1px solid var(--color-border,#e5e3df);
+    border-radius:11px;padding:6px;display:flex;flex-direction:column;gap:4px}
+  .ins-cell--hors{background:transparent;border:0}
+  .ins-cell--dim{background:#faf9f7}
+  .ins-cell--auj{border-color:#e8834a;box-shadow:0 0 0 2px rgba(232,131,74,.16)}
+  .ins-cell-h{display:flex;align-items:center;gap:5px}
+  .ins-cell-j{font-size:12px;font-weight:700;color:#57534e;font-variant-numeric:tabular-nums}
+  .ins-cell-n{font-size:10px;font-weight:800;color:#1a4a3a;background:#e8f4f0;border-radius:99px;padding:0 6px}
+  .ins-add{margin-left:auto;width:19px;height:19px;border-radius:6px;border:1px dashed var(--color-border,#e5e3df);
+    background:#fff;color:#a8a29e;font-size:13px;line-height:1;cursor:pointer;font-family:inherit;opacity:0;transition:opacity .12s}
+  .ins-cell:hover .ins-add{opacity:1}
+  .ins-add:hover{background:#e8f4f0;border-color:#1a4a3a;color:#1a4a3a}
+  .ins-cell-b{display:flex;flex-direction:column;gap:4px}
+  .ins-chip{display:block;width:100%;text-align:left;border:0;border-left:3px solid #1a4a3a;
+    border-radius:7px;padding:5px 7px;cursor:pointer;font-family:inherit}
+  .ins-chip:hover{filter:brightness(.97)}
+  .ins-chip--fait{opacity:.62}
+  .ins-chip-h{font-size:10.5px;font-weight:800;font-variant-numeric:tabular-nums;margin-right:4px}
+  .ins-chip-c{font-size:11.5px;font-weight:700;color:#1c1917}
+  .ins-chip-l,.ins-chip-e{display:block;font-size:10.5px;color:#57534e;line-height:1.3;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ins-chip-e--vide{color:#b45309;font-style:italic}
+
+  /* Vue liste */
+  .ins-liste{display:flex;flex-direction:column;gap:10px}
+  .ins-lj{background:#fff;border:1px solid var(--color-border,#e5e3df);border-radius:12px;padding:11px 13px}
+  .ins-lj-t{font-size:12.5px;font-weight:700;color:#1a4a3a;text-transform:capitalize;margin-bottom:8px}
+  .ins-lj-b{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:6px}
+
+  /* Bandes du haut */
+  .ins-band{border-radius:13px;padding:12px 14px;margin-bottom:12px;border:1px solid}
+  .ins-band--todo{background:#fdf0e8;border-color:#f3c7a8}
+  .ins-band--late{background:#fee2e2;border-color:#f6b7b7}
+  .ins-band-t{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12.5px;font-weight:800;
+    color:#1c1917;margin-bottom:9px}
+  .ins-band-s{font-size:11px;font-weight:500;color:#78716c}
+  .ins-band-b{display:flex;flex-direction:column;gap:5px}
+  .ins-todo{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#fff;border-radius:9px;
+    padding:6px 10px;font-size:12px}
+  .ins-todo-c{font-weight:700;color:#1c1917}
+  .ins-todo-l{color:#78716c;flex:1;min-width:120px}
+  .ins-todo-d{font-weight:700;color:#b91c1c;font-variant-numeric:tabular-nums}
+
+  /* Charge d'équipe */
+  .ins-charge{margin-top:16px;background:#fff;border:1px solid var(--color-border,#e5e3df);
+    border-radius:13px;padding:13px 15px}
+  .ins-charge-b{display:flex;flex-direction:column;gap:6px}
+  .ins-chg{display:flex;align-items:center;gap:10px;font-size:12.5px}
+  .ins-chg-n{min-width:150px;color:#1c1917;font-weight:600}
+  .ins-chg-bar{flex:1;height:7px;border-radius:99px;background:#f5f5f4;overflow:hidden}
+  .ins-chg-bar>i{display:block;height:100%;background:#1a4a3a;border-radius:99px}
+  .ins-chg-v{min-width:22px;text-align:right;font-weight:800;color:#1a4a3a;font-variant-numeric:tabular-nums}
+
+  /* Modals */
+  /* Le modal est un ELEMENT FLEX de .modal-overlay : sa largeur utilisée vient de
+     flex-basis, pas de width — une règle qui ne pose que width est ignorée et le
+     modal reste à la taille par défaut de l'app (460 px), trop étroite pour une
+     fiche à deux colonnes. Les deux sont donc posées ensemble. */
+  #ensModal .modal,#insModal .modal{width:660px;flex-basis:660px;max-width:95vw;
+    max-height:88vh;overflow-y:auto}
+  .ens-ctx{padding:11px 13px;background:#e8f4f0;border-radius:10px;margin-bottom:14px}
+  .ens-ctx-ref{font-size:14px;font-weight:700;color:#1a4a3a}
+  .ens-ctx-sub{font-size:12px;color:#57534e;margin-top:3px;line-height:1.45}
+  .ens-ctx-note{font-size:12px;color:#1c1917;background:#fff;border-radius:8px;padding:7px 9px;margin-top:7px;line-height:1.45}
+  .ens-grp{border:1px solid var(--color-border,#e5e3df);border-radius:11px;padding:11px 13px;margin-bottom:12px}
+  .ens-grp-t{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:10.5px;font-weight:800;
+    text-transform:uppercase;letter-spacing:.06em;color:#1a4a3a;margin-bottom:9px}
+  .ens-grp-h{font-weight:600;text-transform:none;letter-spacing:0;color:#a8a29e;font-size:11px}
+  .ens-grid2{display:grid;grid-template-columns:1fr 1fr;gap:9px 12px}
+  .ens-grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:9px 12px}
+  .ens-f{margin-bottom:9px}
+  .ens-f label{display:block;font-size:11.5px;font-weight:600;color:#57534e;margin-bottom:3px}
+  .ens-f input,.ens-f select,.ens-f textarea,#ensModal select,#insModal select{width:100%;padding:7px 10px;
+    border:1px solid var(--color-border,#e5e3df);border-radius:8px;font-size:13px;font-family:inherit;
+    background:#fff;color:#1c1917;box-sizing:border-box}
+  .ens-f input:focus,.ens-f select:focus,.ens-f textarea:focus{outline:none;border-color:#1a4a3a;
+    box-shadow:0 0 0 3px rgba(26,74,58,.12)}
+  .ens-f input:disabled,.ens-f select:disabled,.ens-f textarea:disabled{background:#faf9f7;color:#78716c}
+  .ens-f textarea{resize:vertical}
+  .ens-hint{font-size:11px;color:#a8a29e;margin:4px 0 0;line-height:1.4}
+  .ens-saved{font-size:11px;color:#a8a29e;margin:-4px 0 12px 2px}
+  .ens-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px}
+  .ens-stsel{display:flex;gap:6px;flex-wrap:wrap}
+  .ens-st{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:99px;
+    border:1px solid var(--color-border,#e5e3df);background:#fff;color:#57534e;font-size:12px;
+    font-weight:600;cursor:pointer}
+  .ens-st input{display:none}
+  .ens-st:hover{background:#f5f5f4}
+  .ens-cmdlist{margin-top:7px;display:flex;flex-direction:column;gap:4px}
+  .ens-cmditem{padding:7px 10px;border:1px solid var(--color-border,#e5e3df);border-radius:9px;
+    font-size:12.5px;cursor:pointer;background:#fff}
+  .ens-cmditem:hover{background:#e8f4f0;border-color:#1a4a3a}
+  .ens-cmditem-s{display:block;font-size:11px;color:#78716c}
+  .ens-cmditem-m{display:block;font-size:11px;font-weight:700;color:#1a4a3a}
+  .ens-cmdnone{padding:7px 10px;font-size:12px;color:#a8a29e}
+  .ens-cmdpick{margin-top:8px;padding:8px 10px;background:#f5f5f4;border-radius:9px;font-size:12.5px;
+    color:#1c1917;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+  .ens-hline{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:7px 9px;border-radius:9px;
+    font-size:12px;cursor:pointer}
+  .ens-hline:hover{background:#f5f5f4}
+  .ens-hline-d{font-weight:700;color:#1c1917;font-variant-numeric:tabular-nums}
+  .ens-hline-e{flex:1;min-width:110px;color:#78716c}
+
+  /* Équipe de pose */
+  .ins-eq{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:5px}
+  .ins-eq-u{display:flex;align-items:center;gap:7px;padding:6px 9px;border-radius:9px;
+    border:1px solid var(--color-border,#e5e3df);background:#fff;font-size:12.5px;cursor:pointer}
+  .ins-eq-u:hover{background:#f5f5f4}
+  .ins-eq-u--on{background:#e8f4f0;border-color:#1a4a3a}
+  .ins-eq-u input{width:16px;height:16px;accent-color:#1a4a3a;flex:none;cursor:pointer}
+  .ins-eq-r{margin-left:auto;font-size:10px;color:#a8a29e;white-space:nowrap}
+
+  @media (max-width:1100px){
+    .ens-kpis{grid-template-columns:repeat(2,1fr)}
+    .ens-tools{margin-left:0;width:100%}
+    .ens-search{flex:1;min-width:0}
+    .ens-grid{grid-template-columns:1fr}
+    /* Sept colonnes restent sept colonnes : une semaine se lit en largeur. En
+       dessous de ~740 px utiles, l'enveloppe défile — en-tête et grille
+       ensemble, puisqu'elles partagent le même conteneur. */
+    .ins-cal-in{min-width:700px}
+    .ins-cell{min-height:92px}
+    #ensModal .modal,#insModal .modal{width:95vw;flex-basis:95vw}
+    .ens-grid2,.ens-grid3{grid-template-columns:1fr}
+    .ins-chg-n{min-width:96px}
   }`;
   document.head.appendChild(st);
 }
