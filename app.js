@@ -97,7 +97,7 @@ function _purgeLocalPlainPasswords() {
 //   3) index.html → app.js?v=YYYYMMDD-…  (+ style.css?v=… si CSS touché)
 // Le numéro principal suit celui du SW (ici v130).
 // ============================================================
-const APP_VERSION = '282 · 2026-12-28';
+const APP_VERSION = '283 · 2026-12-29';
 
 // ============================================================
 // PÔLES ATELIER — domaines de production. Le commercial coche un ou
@@ -38194,9 +38194,12 @@ function renderInstallations(){
       ${_insPeutPlanifier() && !vierge ? `<button class="ens-b ens-b--pri" onclick="insOuvrir('')">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         Planifier</button>` : ''}
-      <button class="ens-b ens-b--ghost" onclick="insImprimer()" title="Imprimer le planning du mois">
+      <button class="ens-b ens-b--ghost" onclick="insImprimerCalendrier()" title="Imprimer le mois en grille, en grands caracteres">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+        Imprimer le calendrier</button>
+      <button class="ens-b ens-b--ghost" onclick="insImprimer()" title="Imprimer la feuille de route : une ligne par intervention">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
-        Imprimer</button>
+        Feuille de route</button>
       <button class="ens-b ens-b--ghost" onclick="insRefresh()" title="Relire la feuille Installations">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
         Actualiser</button>`;
@@ -38519,6 +38522,105 @@ async function insSupprimer(id){
 
 // Impression : la feuille de route du mois, une ligne par intervention. C'est
 // ce qu'on affiche au mur de l'atelier et ce que le chef d'équipe emporte.
+// ── Imprimer le calendrier TEL QUEL ────────────────────────────────────────
+// `insImprimer` sort une feuille de route : une ligne par intervention, triee
+// par jour. C'est le bon format pour l'equipe qui part avec la camionnette.
+// Mais pour AFFICHER le mois — au mur de l'atelier, en reunion — il faut la
+// grille, avec ses sept colonnes, lisible de loin. D'ou cette seconde sortie.
+//
+// On ne photographie pas l'ecran : on regenere la grille en tableau, en POINTS
+// et non en pixels, parce qu'un calendrier affiche a 10,5 px donne environ 2 mm
+// de haut sur le papier. Paysage impose, polices au moins doublees.
+function insImprimerCalendrier(){
+  const mois   = _insMoisAffiche();
+  const [y, m] = mois.split('-').map(Number);
+  const nbJours = new Date(y, m, 0).getDate();
+  const decal   = (new Date(y, m - 1, 1).getDay() + 6) % 7;
+  const parJour    = _insParJour(mois);
+  const cmdParJour = _insCmdParJour(mois);
+
+  const cellule = (j) => {
+    if (!j) return '<td class="hors"></td>';
+    const ymd  = mois + '-' + String(j).padStart(2, '0');
+    const its  = parJour[ymd] || [];
+    const cmds = cmdParJour[ymd] || [];
+    const blocs = its.map(i => {
+      const e  = _ensById(i.enseigneId);
+      const tc = _insTypeConf(i.type);
+      const eq = (i.equipe || []).map(_insNomPoseur).join(', ');
+      return `<div class="b" style="border-left-color:${tc.c};background:${tc.bg}">
+        <div class="b1">${_ensEsc((i.heure || '--') + ' \u00b7 ' + tc.label)}</div>
+        <div class="b2">${_ensEsc((e && e.client) || 'Chantier supprime')}</div>
+        <div class="b3">${_ensEsc(_insLieu(i, e) || 'Lieu a preciser')}</div>
+        <div class="b3">${_ensEsc(eq || 'Equipe a designer')}${i.vehicule ? ' \u00b7 ' + _ensEsc(i.vehicule) : ''}</div>
+      </div>`;
+    }).join('');
+    const blocsCmd = cmds.map(c => {
+      const items = Array.isArray(c.items) ? c.items : [];
+      const art = (items[0] && items[0].name) ? String(items[0].name) : '';
+      return `<div class="b bc">
+        <div class="b1">A POSER</div>
+        <div class="b2">${_ensEsc(c.clientName || '--')}</div>
+        <div class="b3">${_ensEsc(art)}${items.length > 1 ? ' +' + (items.length - 1) : ''}</div>
+        <div class="b3">${_ensEsc(c.adresseLivraison || 'Adresse a preciser')}</div>
+      </div>`;
+    }).join('');
+    const n = its.length + cmds.length;
+    return `<td${n ? '' : ' class="vide"'}>
+      <div class="jour">${j}${n ? ' <span class="n">' + n + '</span>' : ''}</div>
+      ${blocs}${blocsCmd}</td>`;
+  };
+
+  let lignes = '', jour = 1 - decal;
+  while (jour <= nbJours){
+    let tr = '';
+    for (let k = 0; k < 7; k++, jour++) tr += cellule(jour >= 1 && jour <= nbJours ? jour : 0);
+    lignes += '<tr>' + tr + '</tr>';
+  }
+
+  const nbInt = Object.keys(parJour).reduce((t, d) => t + parJour[d].length, 0);
+  const nbCmd = Object.keys(cmdParJour).reduce((t, d) => t + cmdParJour[d].length, 0);
+  const titre = 'Calendrier des poses \u2014 ' + _insMoisLabel(mois);
+
+  const html = `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+    <title>${_ensEsc(titre)}</title>
+    <style>
+      @page{size:A4 landscape;margin:9mm}
+      *{box-sizing:border-box}
+      body{font-family:'DM Sans',Arial,sans-serif;color:#1c1917;margin:0}
+      h1{font-size:21pt;margin:0 0 2px}
+      .sub{font-size:11pt;color:#57534e;margin:0 0 9px}
+      table{width:100%;border-collapse:collapse;table-layout:fixed}
+      th{font-size:12pt;font-weight:700;text-transform:uppercase;letter-spacing:.04em;
+         color:#1a4a3a;background:#e8f4f0;border:1px solid #cfd8d4;padding:5px 4px;width:14.285%}
+      td{border:1px solid #d6d3d1;vertical-align:top;padding:4px;height:3.4cm}
+      td.hors{background:#f5f5f4;border-color:#e7e5e4}
+      td.vide{background:#fcfcfb}
+      .jour{font-size:13pt;font-weight:800;color:#44403c;margin-bottom:3px}
+      .jour .n{font-size:10pt;font-weight:700;color:#1a4a3a;background:#e8f4f0;
+               border-radius:9px;padding:0 5px;vertical-align:2px}
+      .b{border-left:3.5pt solid #1a4a3a;border-radius:3px;padding:3px 4px;margin-bottom:3px;
+         background:#e8f4f0;page-break-inside:avoid}
+      .b.bc{border-left-color:#d97706;background:#fef3c7}
+      .b1{font-size:10.5pt;font-weight:800;color:#1a4a3a}
+      .b.bc .b1{color:#b45309}
+      .b2{font-size:12pt;font-weight:700;line-height:1.2}
+      .b3{font-size:10.5pt;color:#44403c;line-height:1.25;overflow-wrap:anywhere}
+      .foot{margin-top:7px;font-size:9.5pt;color:#78716c}
+    </style></head><body>
+    <h1>${_ensEsc(titre)}</h1>
+    <p class="sub">FOREVER MG \u00b7 ${nbInt} intervention${nbInt > 1 ? 's' : ''} planifiee${nbInt > 1 ? 's' : ''} \u00b7 ${nbCmd} commande${nbCmd > 1 ? 's' : ''} a poser \u00b7 edite le ${new Date().toLocaleDateString('fr-FR')}</p>
+    <table>
+      <thead><tr>${['Lundi','Mardi','Mercredi','Jeudi','Vendredi','Samedi','Dimanche'].map(d => '<th>' + d + '</th>').join('')}</tr></thead>
+      <tbody>${lignes}</tbody>
+    </table>
+    <p class="foot">Vert = intervention planifiee (heure, client, lieu, equipe). Ambre = commande etiquetee dont le chantier n'est pas encore ouvert. Les annulees ne figurent pas.</p>
+    </body></html>`;
+
+  if (typeof _pcfOpenReportWindow === 'function') _pcfOpenReportWindow(html, titre);
+  else { const w = window.open('', '_blank'); if (w){ w.document.write(html); w.document.close(); w.print(); } }
+}
+
 function insImprimer(){
   const mois = _insMoisAffiche();
   const parJour = _insParJour(mois);
@@ -38649,11 +38751,15 @@ function _ensInjectStyle(){
   .ins-sel{min-width:170px}
   .ins-cal{overflow-x:auto;padding-bottom:2px}
   .ins-cal-in{min-width:0}
-  .ins-grid-head{display:grid;grid-template-columns:repeat(7,1fr);gap:7px;margin-bottom:6px}
+  .ins-grid-head{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:7px;margin-bottom:6px}
   .ins-grid-head>div{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;
     color:#a8a29e;text-align:center}
-  .ins-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:7px}
-  .ins-cell{min-height:104px;background:#fff;border:1px solid var(--color-border,#e5e3df);
+  /* minmax(0,1fr) et non 1fr : sinon l'en-tete garde 7 colonnes egales pendant
+     que la grille, elle, s'etire au contenu — et « Lun » ne tombe plus au-dessus
+     du lundi. Mesure avant correction : entete 7x101 px, grille 52/164/183/197/
+     208/286, total 1184 px dans un conteneur de 750. */
+  .ins-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:7px}
+  .ins-cell{min-height:116px;background:#fff;border:1px solid var(--color-border,#e5e3df);
     border-radius:11px;padding:6px;display:flex;flex-direction:column;gap:4px}
   .ins-cell--hors{background:transparent;border:0}
   .ins-cell--dim{background:#faf9f7}
@@ -38672,8 +38778,9 @@ function _ensInjectStyle(){
   .ins-chip--fait{opacity:.62}
   .ins-chip-h{font-size:10.5px;font-weight:800;font-variant-numeric:tabular-nums;margin-right:4px}
   .ins-chip-c{font-size:11.5px;font-weight:700;color:#1c1917}
-  .ins-chip-l,.ins-chip-e{display:block;font-size:10.5px;color:#57534e;line-height:1.3;
-    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ins-chip-c{overflow-wrap:anywhere}
+  .ins-chip-l,.ins-chip-e{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;
+    font-size:10.5px;color:#57534e;line-height:1.3;overflow:hidden;overflow-wrap:anywhere}
   .ins-chip-e--vide{color:#b45309;font-style:italic}
 
   /* Vue liste */
@@ -38780,7 +38887,7 @@ function _ensInjectStyle(){
     /* Sept colonnes restent sept colonnes : une semaine se lit en largeur. En
        dessous de ~740 px utiles, l'enveloppe défile — en-tête et grille
        ensemble, puisqu'elles partagent le même conteneur. */
-    .ins-cal-in{min-width:700px}
+    .ins-cal-in{min-width:720px}
     .ins-cell{min-height:92px}
     #ensModal .modal,#insModal .modal{width:95vw;flex-basis:95vw}
     .ens-grid2,.ens-grid3{grid-template-columns:1fr}
